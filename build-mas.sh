@@ -24,8 +24,12 @@ if [[ -z "$WORK" || "$WORK" == "/" ]]; then
   exit 1
 fi
 
-echo "==> Installing build tools (archiso)"
-pacman -Syu --noconfirm --needed archiso
+echo "==> Installing build tools (archiso, python for the script checks below)"
+# "python" is needed here on the BUILD machine/container itself, for the bug-105 syntax check
+# further down (py_compile) - archlinux:latest does not ship python3 by default, and archiso does
+# not pull it in either, so that check would otherwise fail on every .py script with
+# "python3: command not found" before a single real ISO package gets installed.
+pacman -Syu --noconfirm --needed archiso python
 
 echo "==> Preparing a clean build folder: $WORK"
 rm -rf "$WORK"
