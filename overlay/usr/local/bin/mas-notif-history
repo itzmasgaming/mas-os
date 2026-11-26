@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""mas-notif-history - bug 95: the taskbar had no notification/action centre, so pop-ups vanished
+with no history. This watches the same D-Bus calls every notification pop-up already triggers
+(org.freedesktop.Notifications.Notify, via "dbus-monitor --session ... eavesdrop=true") and saves a
+short history for mas-notif-center to show. It does not own org.freedesktop.Notifications itself,
+so pop-ups keep showing exactly as before through xfce4-notifyd; this only keeps a copy.
+Runs at login (etc/xdg/autostart/mas-notif-history.desktop).
+"""
+import json, os, re, subprocess, sys, time
+
+STORE = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'), 'mas', 'notifications.json')
+MAX_ENTRIES = 200
+STRING_RE = re.compile(r'^\s{3}string "(.*)"\s*$')     # a top-level string argument, dbus-monitor's own indent
+ARG_RE = re.compile(r'^\s{3}(\S+)')                    # any top-level argument line (string, uint32, array, ...)
+
+
+def load():
+    try:
+        with open(STORE) as f:
+            return json.load(f)
+    except Exception:
+        return []
+
+
+def save(entries):
+    try:
+        os.makedirs(os.path.dirname(STORE), exist_ok=True)
+        tmp = STORE + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(entries[:MAX_ENTRIES], f)
+        os.replace(tmp, STORE)
+    except Exception:
+        pass
+
+
+def record(app_name, summary, body):
+    if not summary and not body:
+        return
+    entries = [{'app': app_name, 'summary': summary, 'body': body, 'time': time.time()}] + load()
+    save(entries[:MAX_ENTRIES])
+
+
+def parse_stream(lines):
+    """Reads dbus-monitor's text output and yields (app_name, summary, body) for each Notify call."""
+    in_notify = False
+    args = []     # the top-level argument strings seen so far for the current Notify call, in order
+    collecting = False
+    for line in lines:
+        if 'member=Notify' in line and ('interface=org.freedesktop.Notifications' in line):
+            in_notify = True; args = []; collecting = True
+            continue
+        if collecting:
+            m = ARG_RE.match(line)
+            if m is None:
+                # blank line / next message: the call is finished
+                collecting = False
+                if in_notify and len(args) >= 5:
+                    yield args[0], args[3], args[4]
+                in_notify = False
+                continue
+            sm = STRING_RE.match(line)
+            args.append(sm.group(1) if sm else None)
+
+
+def main():
+    if not os.environ.get('DBUS_SESSION_BUS_ADDRESS') and not os.environ.get('DISPLAY'):
+        return 0
+    try:
+        p = subprocess.Popen(
+            ['dbus-monitor', '--session',
+             "eavesdrop=true,interface='org.freedesktop.Notifications',member='Notify'"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+    except Exception:
+        return 0
+    for app_name, summary, body in parse_stream(iter(p.stdout.readline, '')):
+        record(app_name or '', summary or '', body or '')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

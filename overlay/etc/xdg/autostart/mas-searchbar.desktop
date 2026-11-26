@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=MAS taskbar search box
+Exec=/usr/local/bin/mas-searchbar
+NoDisplay=true
+OnlyShowIn=XFCE;
+X-GNOME-Autostart-Delay=3

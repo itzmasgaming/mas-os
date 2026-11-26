@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
-"""mas-recovery - the recovery key for the MAS password. Run as root.
+"""mas-recovery - the recovery key and authenticator-app code for the MAS password. Run as root.
 
-  mas-recovery new [--user NAME]  make a new recovery key for NAME and print it (the old key stops working)
-  mas-recovery reset              forgot the password: ask for the recovery key, then set a new password
-  mas-recovery status             say whether a recovery key exists
+  mas-recovery new [--user NAME]         make a new recovery key for NAME and print it (the old key stops working)
+  mas-recovery setup-totp [--user NAME]  make a new authenticator-app code for NAME, print its otpauth:// link
+                                          (feature 113). The old authenticator code, if any, stops working;
+                                          the recovery key above still works as a backup either way.
+  mas-recovery reset                     forgot the password: ask for the recovery key OR the current 6-digit
+                                          authenticator-app code, then set a new password
+  mas-recovery status                    say whether a recovery key / authenticator code exists
 
 The key itself is never stored. Only a salted hash of it is kept in /var/lib/mas/recovery (root only).
-A password set through MAS is used for the user AND for root.
+The authenticator-app secret IS stored there too (there is no way to hash a TOTP secret and still check
+codes against it), so it is only as safe as that root-only file; it is printed once, at setup, and never
+again afterwards.
+Resetting the password here only changes the account's own password, not root's.
 """
 import base64
 import getpass
@@ -17,12 +24,25 @@ import os
 import pwd
 import secrets
 import shutil
+import struct
 import subprocess
 import sys
 import time
+import urllib.parse
 
 STORE = os.environ.get("MAS_RECOVERY_STORE", "/var/lib/mas/recovery")
 ITERS = 600_000
+
+# feature 113: TOTP (RFC 6238), the authenticator-app code.
+# Google Authenticator and Microsoft Authenticator ignore a custom "period" and always use 30
+# seconds, so 30 is the default here - that way the code works in every common app, including
+# those two. Aegis, 2FAS, FreeOTP+, Ente Auth, Bitwarden and KeePassXC do honour a custom period,
+# if this is ever changed.
+TOTP_PERIOD = 30
+TOTP_DIGITS = 6
+TOTP_DRIFT = 1          # +/- 1 step, for a clock that is not perfectly in sync
+TOTP_MAX_TRIES = 5
+TOTP_LOCKOUT_SECONDS = 5 * 60
 
 
 def normalize(key):
@@ -38,15 +58,43 @@ def digest(key, salt, iters=ITERS):
     return hashlib.pbkdf2_hmac("sha256", normalize(key).encode(), salt, iters)
 
 
-def save(user, key):
+def save(user, key, keep_totp=True):
     salt = secrets.token_bytes(16)
     data = {"user": user, "salt": salt.hex(), "iters": ITERS, "hash": digest(key, salt).hex()}
+    if keep_totp:
+        old = load()
+        if old and old.get("user") == user and old.get("totp_secret"):
+            data["totp_secret"] = old["totp_secret"]
+            data["totp_period"] = old.get("totp_period", TOTP_PERIOD)
+            data["totp_digits"] = old.get("totp_digits", TOTP_DIGITS)
     os.makedirs(os.path.dirname(STORE), exist_ok=True)
     tmp = STORE + ".new"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(data, f)
     os.replace(tmp, STORE)
+
+
+def save_totp(user, secret, period=TOTP_PERIOD, digits=TOTP_DIGITS):
+    """Adds/replaces the authenticator-app secret on top of whatever recovery-key data already
+    exists for this user (feature 113). Makes a backup recovery key too if none exists yet, and
+    returns it (None if a recovery key already existed and nothing needed to be made)."""
+    data = load()
+    new_key = None
+    if not data or data.get("user") != user:
+        new_key = make_key()
+        salt = secrets.token_bytes(16)
+        data = {"user": user, "salt": salt.hex(), "iters": ITERS, "hash": digest(new_key, salt).hex()}
+    data["totp_secret"] = secret
+    data["totp_period"] = period
+    data["totp_digits"] = digits
+    os.makedirs(os.path.dirname(STORE), exist_ok=True)
+    tmp = STORE + ".new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, STORE)
+    return new_key
 
 
 def load():
@@ -64,9 +112,65 @@ def verify(data, key):
     return hmac.compare_digest(got.hex(), data["hash"])
 
 
+# ---------- TOTP (RFC 6238 / RFC 4226), feature 113 ----------
+def make_totp_secret():
+    return base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")   # 160 bits, the usual size
+
+
+def hotp(secret_b32, counter, digits=TOTP_DIGITS):
+    key = base64.b32decode(secret_b32 + "=" * (-len(secret_b32) % 8))
+    msg = struct.pack(">Q", counter)
+    h = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = h[-1] & 0x0F
+    code = (struct.unpack(">I", h[offset:offset + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
+    return str(code).zfill(digits)
+
+
+def totp_now(secret_b32, period=TOTP_PERIOD, digits=TOTP_DIGITS, when=None):
+    counter = int((when if when is not None else time.time()) // period)
+    return hotp(secret_b32, counter, digits)
+
+
+def totp_valid(secret_b32, code, period=TOTP_PERIOD, digits=TOTP_DIGITS, drift=TOTP_DRIFT, when=None):
+    code = "".join(c for c in code if c.isdigit())
+    if len(code) != digits:
+        return False
+    now = when if when is not None else time.time()
+    counter = int(now // period)
+    for step in range(-drift, drift + 1):
+        if hmac.compare_digest(hotp(secret_b32, counter + step, digits), code):
+            return True
+    return False
+
+
+def otpauth_uri(secret_b32, user, period=TOTP_PERIOD, digits=TOTP_DIGITS, issuer="MAS-OS"):
+    label = urllib.parse.quote("%s:%s" % (issuer, user))
+    q = urllib.parse.urlencode({"secret": secret_b32, "issuer": issuer, "period": period,
+                                 "digits": digits, "algorithm": "SHA1"})
+    return "otpauth://totp/%s?%s" % (label, q)
+
+
+def verify_either(data, answer):
+    """Accepts either the recovery key or the current authenticator-app code (feature 113);
+    the recovery key keeps working as a backup even after an authenticator app is set up."""
+    digits_only = "".join(c for c in answer if c.isdigit())
+    if digits_only == answer and len(digits_only) == TOTP_DIGITS and data.get("totp_secret"):
+        return totp_valid(data["totp_secret"], answer, data.get("totp_period", TOTP_PERIOD),
+                           data.get("totp_digits", TOTP_DIGITS), TOTP_DRIFT)
+    return verify(data, answer)
+
+
 def show_qr(text):
     if shutil.which("qrencode"):
         subprocess.run(["qrencode", "-t", "ANSIUTF8", "-m", "1", text], check=False)
+
+
+def qr_png(text, path):
+    """Used by mas-recovery-gui (bug 87) to show a real QR image instead of ANSI art."""
+    if not shutil.which("qrencode"):
+        return False
+    r = subprocess.run(["qrencode", "-t", "PNG", "-m", "2", "-s", "8", "-o", path, text], check=False)
+    return r.returncode == 0
 
 
 def scan_camera():
@@ -82,10 +186,13 @@ def scan_camera():
     return out.strip().splitlines()[0] if out.strip() else ""
 
 
-def ask_key():
+def ask_key(data):
+    prompt = ("   Recovery key or authenticator-app code (S = scan with a camera, Enter = cancel): "
+              if data.get("totp_secret") else
+              "   Recovery key (S = scan with a camera, Enter = cancel): ")
     while True:
         try:
-            ans = input("   Recovery key (S = scan with a camera, Enter = cancel): ").strip()
+            ans = input(prompt).strip()
         except EOFError:
             return None
         if not ans:
@@ -113,8 +220,9 @@ def ask_new_password():
 
 
 def set_passwords(user, password):
-    # The same password for the user and for root
-    subprocess.run(["chpasswd"], input="%s:%s\nroot:%s\n" % (user, password, password), text=True, check=True)
+    # bug 85: this used to also set root's password to the same value as the user's - whoever
+    # learns (or guesses) the user's password got root too. Only the user's own password changes here.
+    subprocess.run(["chpasswd"], input="%s:%s\n" % (user, password), text=True, check=True)
 
 
 def cmd_new(argv):
@@ -127,6 +235,41 @@ def cmd_new(argv):
     key = make_key()
     save(user, key)
     print(key)
+    return 0
+
+
+def cmd_setup_totp(argv):
+    """feature 113: a fresh authenticator-app secret. Printed (and shown as a QR) exactly once,
+    here - never again afterwards, by design. --uri-only is for mas-recovery-gui and Settings,
+    which draw their own QR image instead of the ANSI one."""
+    user = os.environ.get("SUDO_USER") or ""
+    if "--user" in argv:
+        user = argv[argv.index("--user") + 1]
+    if not user or user == "root":
+        print("mas-recovery: tell me which user: mas-recovery setup-totp --user NAME", file=sys.stderr)
+        return 1
+    uri_only = "--uri-only" in argv
+    secret = make_totp_secret()
+    new_key = save_totp(user, secret, TOTP_PERIOD, TOTP_DIGITS)
+    uri = otpauth_uri(secret, user, TOTP_PERIOD, TOTP_DIGITS)
+    if uri_only:
+        print(uri)
+        if new_key:
+            print("KEY " + new_key)       # a backup recovery key had to be made alongside it
+        return 0
+    print()
+    print("   MAS OS - authenticator app")
+    print("   --------------------------")
+    print("   Scan this with Google Authenticator, Microsoft Authenticator, Aegis, 2FAS or similar.")
+    print("   This will not be shown again.")
+    print()
+    show_qr(uri)
+    print("   %s" % uri)
+    if new_key:
+        print()
+        print("   A backup recovery key was also made, in case you lose the app:")
+        print("       %s" % new_key)
+    print()
     return 0
 
 
@@ -145,20 +288,25 @@ def cmd_reset():
         print("   The account '%s' no longer exists." % user)
         return 1
     print("   Account: %s" % user)
-    print("   Type the recovery key you saved (like ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ).")
+    if data.get("totp_secret"):
+        print("   Type the current code from your authenticator app, or the recovery key you saved")
+        print("   (like ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ) if you no longer have the app.")
+    else:
+        print("   Type the recovery key you saved (like ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ).")
     print()
-    for _ in range(5):
-        key = ask_key()
+    # feature 113: 5 wrong tries, then a 5-minute wait - the same limit whichever of the two you use
+    for _ in range(TOTP_MAX_TRIES):
+        key = ask_key(data)
         if key is None:
             print("   Cancelled.")
             return 1
-        if verify(data, key):
+        if verify_either(data, key):
             break
-        print("   That key is not right. Try again.")
+        print("   That is not right. Try again.")
         time.sleep(2)
     else:
-        print("   Too many wrong tries.")
-        time.sleep(5)
+        print("   Too many wrong tries. Waiting %d minutes..." % (TOTP_LOCKOUT_SECONDS // 60))
+        time.sleep(TOTP_LOCKOUT_SECONDS)
         return 1
     password = ask_new_password()
     if password is None:
@@ -168,7 +316,7 @@ def cmd_reset():
     newkey = make_key()
     save(user, newkey)
     print()
-    print("   Done. Your new password is set (for %s and for root)." % user)
+    print("   Done. Your new password is set for %s." % user)
     print("   The old recovery key no longer works. Your NEW recovery key is:")
     print()
     print("       %s" % newkey)
@@ -189,13 +337,19 @@ def main():
         return 0
     if args[0] == "status":
         data = load()
-        print("recovery key: yes (user %s)" % data["user"] if data else "recovery key: none")
+        if not data:
+            print("recovery key: none")
+        else:
+            print("recovery key: yes (user %s)" % data["user"])
+            print("authenticator app: %s" % ("yes" if data.get("totp_secret") else "no"))
         return 0
     if os.geteuid() != 0:
         print("mas-recovery: run it as root (sudo mas-recovery %s)" % args[0], file=sys.stderr)
         return 1
     if args[0] == "new":
         return cmd_new(args[1:])
+    if args[0] == "setup-totp":
+        return cmd_setup_totp(args[1:])
     if args[0] == "reset":
         return cmd_reset()
     print(__doc__)

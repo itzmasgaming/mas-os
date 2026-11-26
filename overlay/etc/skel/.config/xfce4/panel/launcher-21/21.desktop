@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Notifications
+Comment=
+Exec=/usr/local/bin/mas-launch /usr/local/bin/mas-notif-center
+Icon=mas-notif-center
+Terminal=false
+StartupNotify=false

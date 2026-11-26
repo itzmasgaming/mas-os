@@ -4,16 +4,27 @@ APP=com.brave.Browser
 
 if ! flatpak info "$APP" >/dev/null 2>&1; then
   if [[ -z "${MAS_IN_TERM:-}" ]] && command -v xfce4-terminal >/dev/null 2>&1; then
-    exec env MAS_IN_TERM=1 xfce4-terminal --title "Brave setup" -x "$0" "$@"
+    # --hold keeps the window open after the script exits, so the "ready"/failure
+    # message below is still visible instead of the window closing at once.
+    exec env MAS_IN_TERM=1 xfce4-terminal --hold --title "Brave setup" -x "$0" "$@"
   fi
   echo "Installing Brave (first time only, needs internet)..."
   flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
   if ! flatpak install --user -y flathub "$APP"; then
-    echo "Install failed."
-    read -r -p "Press Enter to close..." _
+    echo
+    echo "Install failed. Check your internet connection and try opening Brave again."
     exit 1
   fi
   xdg-settings set default-web-browser com.brave.Browser.desktop >/dev/null 2>&1 || true
+  echo
+  echo "Brave is installed. Starting it now..."
+  # Launch in the background (not exec) so this terminal can print the ready
+  # message and close cleanly instead of appearing to vanish instantly.
+  setsid flatpak run "$APP" "$@" >/dev/null 2>&1 &
+  disown
+  sleep 1
+  echo "Done - you can close this window."
+  exit 0
 fi
 
 exec flatpak run "$APP" "$@"

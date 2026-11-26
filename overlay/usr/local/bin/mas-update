@@ -26,10 +26,21 @@ LOG = R + '/var/log/mas-update.log'
 MAX_MANIFEST = 1 << 20
 MAX_PAYLOAD = 600 << 20
 # a payload may only touch these places
+# bug 108: this used to have no way to ship etc/mas-release, etc/nftables.conf, sddm's own config,
+# or any sudoers file but the one literal "20-mas-" prefix - so an update could never fix the
+# version file itself, the firewall rules, the login screen's config, or the other sudoers files
+# build-mas.sh actually creates (sudoers.d/mas-live, sudoers.d/10-mas-wheel).
 ALLOWED = ('usr/local/bin/', 'usr/share/mas/', 'usr/share/themes/', 'usr/share/icons/', 'usr/share/applications/', 'usr/share/sddm/themes/mas/',
-           'usr/share/plymouth/themes/mas/', 'etc/skel/', 'etc/mas/', 'etc/xdg/', 'etc/mas-release.d/', 'usr/lib/systemd/system/mas-',
-           'etc/systemd/system/mas-', 'etc/sudoers.d/20-mas-', 'etc/polkit-1/rules.d/49-mas-')
+           'usr/share/plymouth/themes/mas/', 'etc/skel/', 'etc/mas/', 'etc/xdg/', 'etc/mas-release.d/', 'etc/mas-release', 'etc/nftables.conf',
+           'etc/sddm.conf.d/', 'usr/lib/systemd/system/mas-', 'etc/systemd/system/mas-', 'etc/polkit-1/rules.d/49-mas-')
 NEVER = ('etc/mas/update.conf',)                         # the user's own settings are not replaced
+# sudoers files grant root without a password, so they get their own narrow pattern instead of a
+# plain prefix: only "sudoers.d/mas-NAME" or "sudoers.d/NN-mas-NAME", never anything broader.
+SUDOERS_RE = re.compile(r'^etc/sudoers\.d/(\d+-)?mas-[\w.-]+$')
+
+
+def path_allowed(name):
+    return name.startswith(ALLOWED) or bool(SUDOERS_RE.match(name))
 
 
 def log(msg):
@@ -91,10 +102,18 @@ def fetch(url, limit):
     if not (url.startswith('https://') or (os.environ.get('MAS_TEST') and url.startswith(('file://', 'http://')))):
         raise ValueError('only https addresses are allowed')
     req = urllib.request.Request(url, headers={'User-Agent': 'MAS-updater/1'})
-    with urllib.request.urlopen(req, timeout=25) as r:
-        data = r.read(limit + 1)
-    if len(data) > limit: raise ValueError('file too big')
-    return data
+    last = None
+    for timeout in (10, 25):                        # quick retry on a hiccup before the long wait
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = r.read(limit + 1)
+            if len(data) > limit: raise ValueError('file too big')
+            return data
+        except ValueError:
+            raise
+        except Exception as e:
+            last = e
+    raise last
 
 
 def get_manifest():
@@ -121,9 +140,11 @@ def cmd_check():
         save_status(state='error' if load_status().get('state') != 'installed' else 'installed', error=str(e), checked=now)
         return None
     latest = str(m['latest'])
-    pl = m.get('payload') or {}
     if m.get('min_version') and vkey(cur) < vkey(str(m['min_version'])):
         save_status(state='error', error=f'update {latest} needs MAS {m["min_version"]} first', checked=now)
+        return None
+    if vkey(latest) > vkey(cur) and not (m.get('payload') or {}).get('url') and not m.get('packages') and not m.get('system_upgrade') and not m.get('remove'):
+        save_status(state='error', error=f'update {latest} has no payload or packages to install', checked=now)
         return None
     if vkey(latest) > vkey(cur):
         log(f'new version {latest} (installed {cur})')
@@ -147,7 +168,7 @@ def safe_members(tf):
             out.append(mem); continue
         if not mem.isfile():
             raise ValueError(f'update has a link or device file: {mem.name}')
-        if name == '.mas/post-update.sh' or (name.startswith(ALLOWED) and name not in NEVER):
+        if name == '.mas/post-update.sh' or (path_allowed(name) and name not in NEVER):
             total += mem.size
             if total > MAX_PAYLOAD: raise ValueError('update too big')
             out.append(mem)
@@ -175,10 +196,15 @@ def verify_sig(path, sigurl):
 
 
 def snapshot(desc):
-    if R or not shutil.which('snapper'): return
+    if R: return
+    if not shutil.which('snapper'):
+        log('no restore point: snapper is not installed (continuing without one)')
+        return
     try:
         if subprocess.run(['snapper', '-c', 'root', 'get-config'], capture_output=True).returncode == 0:
             subprocess.run(['snapper', '-c', 'root', 'create', '-d', desc], capture_output=True, timeout=120)
+        else:
+            log('no restore point: snapper is not set up for this filesystem (e.g. ext4 instead of btrfs) - continuing without one')
     except Exception as e:
         log(f'restore point failed (continuing): {e}')
 
@@ -186,6 +212,7 @@ def snapshot(desc):
 def cmd_install():
     st = load_status()
     m = st.get('manifest') if st.get('state') == 'available' else None
+    if m and vkey(str(m.get('latest', '0'))) <= vkey(current_version()): m = None     # already installed: look again
     if not m:
         m = cmd_check()
     if not m:
@@ -234,6 +261,29 @@ def cmd_install():
             if os.path.isfile(post) and not R:
                 r = subprocess.run(['/bin/bash', post], capture_output=True, text=True, timeout=300, cwd='/')
                 log('post-update: ' + (r.stdout + r.stderr)[-800:])
+                if r.returncode != 0:
+                    raise RuntimeError(f'post-update script failed (exit {r.returncode}): ' + (r.stderr or r.stdout)[-300:])
+            did = True
+        # bug 107: updates could only ever add or replace a file, never remove one that an older
+        # version left behind - a renamed or retired file would sit there forever on every install.
+        remove = m.get('remove') or []
+        if remove:
+            if not isinstance(remove, list) or not all(isinstance(x, str) for x in remove):
+                raise ValueError('the update list has a bad "remove" entry')
+            backup = os.path.join(STATE_DIR, f'backup-{cur}')
+            for rel in remove:
+                rel = rel[2:] if rel.startswith('./') else rel
+                if rel.startswith('/') or '..' in rel.split('/') or not path_allowed(rel) or rel in NEVER:
+                    raise ValueError(f'update tries to remove a protected place: {rel}')
+                dst = os.path.join(R + '/', rel)
+                if os.path.lexists(dst):
+                    b = os.path.join(backup, rel); os.makedirs(os.path.dirname(b), exist_ok=True)
+                    try: shutil.copy2(dst, b)
+                    except Exception: pass
+                    os.remove(dst)
+                    log(f'removed {rel}')
+                else:
+                    log(f'nothing to remove (already gone): {rel}')
             did = True
         if not did:
             raise ValueError('the update list has nothing to install')
@@ -262,6 +312,8 @@ def main():
     if cmd == 'status':
         st = load_status(); st['current'] = current_version()
         st.pop('manifest', None)
+        # an update that is already installed (also by hand) is not "available" any more
+        if st.get('state') == 'available' and vkey(str(st.get('latest', '0'))) <= vkey(st['current']): st['state'] = 'uptodate'
         st['reboot_needed'] = os.path.exists(REBOOT_FLAG)
         print(json.dumps(st)); return 0
     if cmd not in ('auto', 'check', 'install'):

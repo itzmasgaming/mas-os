@@ -4,12 +4,35 @@
 # Also: the boot option  mas.recovery  goes straight to the reset (edit the boot entry to add it).
 CMDLINE="${MAS_CMDLINE:-/proc/cmdline}"
 RECOVERY="${MAS_RECOVERY_TOOL:-/usr/local/bin/mas-recovery}"
+RECOVERY_GUI="${MAS_RECOVERY_GUI:-/usr/local/bin/mas-recovery-gui}"
 FLAG="${MAS_RESET_FLAG:-/run/mas-boot-reset}"
 rm -f "$FLAG"
 
+# bug 87: "mas-recovery reset" was always a bare terminal prompt, even though this runs before any
+# desktop session exists. If a graphics stack is available, give it a real, graphical screen instead
+# by starting a private X session with mas-recovery-gui as its only client; otherwise fall back to
+# the text version exactly as before (e.g. a serial console, or no GPU/DRM device).
+do_graphical_reset() {
+  command -v Xorg >/dev/null 2>&1 || return 1
+  [[ -x "$RECOVERY_GUI" ]] || return 1
+  ls /dev/dri/card* >/dev/null 2>&1 || return 1
+  local active vt n=1
+  active="$(cat /sys/class/tty/tty0/active 2>/dev/null)"           # e.g. "tty2" - no extra package needed
+  vt="${active#tty}"; [[ "$vt" =~ ^[0-9]+$ ]] || vt=1
+  while [[ -e "/tmp/.X11-unix/X$n" ]]; do n=$((n + 1)); done
+  Xorg "vt$vt" ":$n" -nolisten tcp >/dev/null 2>&1 &
+  local xpid=$!
+  for _ in $(seq 1 50); do [[ -S "/tmp/.X11-unix/X$n" ]] && break; sleep 0.1; done
+  if [[ ! -S "/tmp/.X11-unix/X$n" ]]; then kill "$xpid" 2>/dev/null; return 1; fi
+  DISPLAY=":$n" "$RECOVERY_GUI"
+  local rc=$?
+  kill "$xpid" 2>/dev/null
+  return $rc
+}
+
 do_reset() {
   if command -v plymouth >/dev/null 2>&1; then plymouth quit 2>/dev/null || true; fi
-  "$RECOVERY" reset
+  do_graphical_reset || "$RECOVERY" reset
   sleep 2
 }
 

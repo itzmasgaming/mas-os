@@ -1,13 +1,40 @@
 #!/usr/bin/env bash
-# mas-restore - shows the restore points (Btrfs snapshots) and makes a new one.
+# mas-restore - pick a restore point (Btrfs snapshot): go back to it, delete it, or make a new one.
 SU="sudo -n /usr/local/bin/mas-restore-root"
+T="Restore points"
+make_one() {
+  if $SU create >/dev/null 2>&1; then zenity --info --no-wrap --title "$T" --text "Restore point made." --timeout 3 2>/dev/null
+  else zenity --error --no-wrap --title "$T" --text "Could not make a restore point."; fi
+}
 while true; do
-  list="$($SU list 2>&1)" || { zenity --error --no-wrap --title "Restore points" --text "Restore points are not available on this system.\n(They need an installed MAS on Btrfs.)"; exit 1; }
-  choice="$(printf '%s\n' "$list" | zenity --text-info --title "Restore points" --width 640 --height 420 --font "monospace 10" \
-            --ok-label "Make a restore point now" --cancel-label "Close" 2>/dev/null)" || exit 0
-  if $SU create >/dev/null 2>&1; then
-    zenity --info --no-wrap --title "Restore points" --text "Restore point made." --timeout 3 2>/dev/null
-  else
-    zenity --error --no-wrap --title "Restore points" --text "Could not make a restore point."; exit 1
+  rows="$($SU list-raw 2>/dev/null)" || { zenity --error --no-wrap --title "$T" --text "Restore points are not available on this system.\n(They need an installed MAS on Btrfs.)"; exit 1; }
+  args=()
+  while IFS='|' read -r n d desc; do
+    [[ "$n" =~ ^[0-9]+$ ]] && (( n > 0 )) && args+=("$n" "$d" "${desc:-(no name)}")
+  done <<< "$rows"
+  if (( ${#args[@]} == 0 )); then
+    zenity --question --no-wrap --title "$T" --text "There are no restore points yet.\nMake one now?" --ok-label "Make one" --cancel-label "Close" 2>/dev/null || exit 0
+    make_one; continue
   fi
+  out="$(zenity --list --title "$T" --text "Pick a restore point:" --width 720 --height 440 \
+        --column "#" --column "Date" --column "What" "${args[@]}" \
+        --ok-label "Open" --cancel-label "Close" --extra-button "Make a restore point now" 2>/dev/null)"; rc=$?
+  if [[ "$out" == "Make a restore point now" ]]; then make_one; continue; fi
+  (( rc == 0 )) && [[ -n "$out" ]] || exit 0
+  n="${out%%|*}"
+  act="$(zenity --list --radiolist --title "$T" --text "Restore point $n" --width 460 --height 260 \
+        --column "" --column "Action" TRUE "Go back to this restore point" FALSE "Delete this restore point" 2>/dev/null)" || continue
+  case "$act" in
+    "Go back"*)
+      zenity --question --no-wrap --title "$T" --text "Go back to restore point $n?\n\nProgram and system files return to how they were then. Your own files in your Home folder are NOT changed.\nThe present state is saved first, and the computer restarts." --ok-label "Go back" --cancel-label "Cancel" 2>/dev/null || continue
+      if msg="$($SU rollback "$n" 2>&1)"; then
+        zenity --question --no-wrap --title "$T" --text "Ready. Restart now to finish?" --ok-label "Restart now" --cancel-label "Later" 2>/dev/null && systemctl reboot
+        exit 0
+      else
+        zenity --error --no-wrap --title "$T" --text "Could not go back.\n\n$msg"
+      fi ;;
+    "Delete"*)
+      zenity --question --no-wrap --title "$T" --text "Delete restore point $n?" --ok-label "Delete" --cancel-label "Cancel" 2>/dev/null || continue
+      $SU delete "$n" >/dev/null 2>&1 || zenity --error --no-wrap --title "$T" --text "Could not delete it." ;;
+  esac
 done

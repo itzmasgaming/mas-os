@@ -13,6 +13,8 @@ set -u
 DIR="$HOME/Sandbox"
 mkdir -p "$DIR"
 
+NETCONF="$HOME/.config/mas/sandbox-net"
+
 say() {
   if command -v zenity >/dev/null 2>&1; then
     zenity --info --no-wrap --title "MAS Sandbox" --text "$1"
@@ -20,6 +22,13 @@ say() {
     printf '%b\n' "$1"
   fi
 }
+
+# "mas-sandbox --forget-net" clears the remembered internet choice so it asks again next time.
+if [[ "${1:-}" == "--forget-net" ]]; then
+  rm -f "$NETCONF"
+  say "Forgot the remembered internet choice. Sandbox will ask again next time."
+  exit 0
+fi
 
 shopt -s nullglob
 files=("$DIR"/*.iso "$DIR"/*.qcow2 "$DIR"/*.img)
@@ -29,8 +38,50 @@ if [[ ${#files[@]} -eq 0 ]]; then
 fi
 
 img="${files[0]}"
-if [[ ${#files[@]} -gt 1 ]] && command -v zenity >/dev/null 2>&1; then
-  img="$(zenity --file-selection --title "MAS Sandbox" --filename "$DIR/" --file-filter "Disk images | *.iso *.qcow2 *.img")" || exit 0
+if [[ ${#files[@]} -gt 1 ]]; then
+  if command -v zenity >/dev/null 2>&1; then
+    # A short pickable list instead of a slow full file-selection dialog.
+    rows=()
+    for f in "${files[@]}"; do
+      sz="$(du -h "$f" 2>/dev/null | cut -f1)"
+      rows+=("$(basename "$f")" "${sz:-?}")
+    done
+    choice="$(zenity --list --title "MAS Sandbox" --text "Pick an image to start:" \
+              --width 480 --height 360 --column "File" --column "Size" "${rows[@]}" \
+              --ok-label "Start" --cancel-label "Cancel" 2>/dev/null)" || exit 0
+    [[ -n "$choice" ]] || exit 0
+    img="$DIR/$choice"
+  fi
+fi
+
+# Make sure /var/tmp has room for the virtual disk before creating it (qcow2 is thin-provisioned,
+# but it can still grow up to this size, and a full /var/tmp can break other things on the system).
+DISK_SIZE_GB="${MAS_SANDBOX_DISK_SIZE:-40}"
+NEED_BYTES=$(( DISK_SIZE_GB * 1024 * 1024 * 1024 ))
+AVAIL_BYTES=$(df --output=avail -B1 /var/tmp 2>/dev/null | tail -n1)
+AVAIL_BYTES="${AVAIL_BYTES:-0}"
+MIN_BYTES=$(( 5 * 1024 * 1024 * 1024 ))  # refuse to even start below 5 GB free
+if [[ "$img" == *.iso ]]; then
+  if (( AVAIL_BYTES < MIN_BYTES )); then
+    say "Not enough free space in /var/tmp to start the Sandbox (less than 5 GB free).\n\nFree up some space and try again."
+    exit 1
+  fi
+  if (( AVAIL_BYTES < NEED_BYTES )); then
+    AVAIL_GB=$(( AVAIL_BYTES / 1024 / 1024 / 1024 ))
+    if command -v zenity >/dev/null 2>&1; then
+      if zenity --question --no-wrap --title "MAS Sandbox" --ok-label "Use a smaller disk" --cancel-label "Cancel" \
+           --text "Only about ${AVAIL_GB} GB is free in /var/tmp, less than the usual ${DISK_SIZE_GB} GB sandbox disk.\n\nStart with a smaller disk instead (about $(( AVAIL_GB - 2 )) GB)?"; then
+        DISK_SIZE_GB=$(( AVAIL_GB - 2 ))
+        (( DISK_SIZE_GB < 4 )) && DISK_SIZE_GB=4
+      else
+        exit 0
+      fi
+    else
+      echo "Warning: only ~${AVAIL_GB} GB free in /var/tmp; shrinking sandbox disk to fit." >&2
+      DISK_SIZE_GB=$(( AVAIL_GB - 2 ))
+      (( DISK_SIZE_GB < 4 )) && DISK_SIZE_GB=4
+    fi
+  fi
 fi
 
 TMP="$(mktemp -d /var/tmp/mas-sandbox.XXXXXX)"
@@ -49,11 +100,16 @@ else
 fi
 
 # Internet in the sandbox also lets the guest reach services on this computer's own address
-# (QEMU limitation). So ask, and default to the safer answer when the choice is not set.
+# (QEMU limitation). Ask once, then remember the choice (use "mas-sandbox --forget-net" to ask again).
 if [[ -z "${MAS_SANDBOX_NET:-}" ]]; then
+  if [[ -r "$NETCONF" ]]; then
+    MAS_SANDBOX_NET="$(cat "$NETCONF" 2>/dev/null)"
+  fi
+fi
+if [[ "${MAS_SANDBOX_NET:-}" != "user" && "${MAS_SANDBOX_NET:-}" != "none" ]]; then
   if command -v zenity >/dev/null 2>&1; then
     if zenity --question --no-wrap --title "MAS Sandbox" --ok-label "Internet on" --cancel-label "No internet (safest)" \
-         --text $'Should the Sandbox have internet?\n\nWith internet the guest can download things, but it can also reach programs that listen on this computer. Choose "No internet" for anything you do not trust.'; then
+         --text $'Should the Sandbox have internet?\n\nWith internet the guest can download things, but it can also reach programs that listen on this computer. Choose "No internet" for anything you do not trust.\n\nThis choice is remembered for next time. Run "mas-sandbox --forget-net" to be asked again.'; then
       MAS_SANDBOX_NET=user
     else
       MAS_SANDBOX_NET=none
@@ -61,6 +117,8 @@ if [[ -z "${MAS_SANDBOX_NET:-}" ]]; then
   else
     MAS_SANDBOX_NET=none
   fi
+  mkdir -p "$(dirname "$NETCONF")"
+  printf '%s' "$MAS_SANDBOX_NET" > "$NETCONF" 2>/dev/null || true
 fi
 if [[ "${MAS_SANDBOX_NET}" == "none" ]]; then
   args+=(-nic none)
@@ -70,7 +128,7 @@ fi
 
 case "$img" in
   *.iso)
-    qemu-img create -f qcow2 "$TMP/disk.qcow2" 40G >/dev/null
+    qemu-img create -f qcow2 "$TMP/disk.qcow2" "${DISK_SIZE_GB}G" >/dev/null
     args+=(-drive "file=$TMP/disk.qcow2,if=virtio" -cdrom "$img" -boot d)
     ;;
   *.qcow2)

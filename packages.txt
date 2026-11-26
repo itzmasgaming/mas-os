@@ -16,6 +16,7 @@ xfconf
 thunar
 thunar-volman
 gvfs
+gvfs-smb   # bug 11: "Network" opens Thunar's network:/// browser now, but without this it can't see SMB/Windows shares
 xfce4-terminal
 xfce4-notifyd
 xfce4-pulseaudio-plugin
@@ -113,3 +114,32 @@ dmidecode
 pciutils
 xorg-xkbcomp
 xfce4-screensaver
+
+# Everyday apps (bugs 20-26): text editor, image viewer, PDF viewer, calculator, screenshots, video/music player, standard folders
+mousepad
+ristretto
+evince
+galculator
+xfce4-screenshooter
+parole
+gst-plugins-good
+gst-libav
+xdg-user-dirs
+
+# Bugs 27-31: disk tool, printing, Bluetooth, zip/extract, night light
+gnome-disk-utility
+cups
+bluez
+bluez-utils
+file-roller
+redshift
+
+# Bug 82: a tiny window manager inside the Wine sandbox's private screen, so windows get title bars
+# and can be moved/resized/maximized instead of floating with no decorations
+xorg-twm
+
+# Bug 86: lets the password-recovery screen actually scan a QR code with a webcam
+zbar
+
+# Bug 94: keyboard layout indicator in the taskbar
+xfce4-xkb-plugin

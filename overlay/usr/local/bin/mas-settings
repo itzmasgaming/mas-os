@@ -22,7 +22,7 @@ def sh(*a, timeout=120):
 
 
 def appearance():
-    rc, out = sh(APPEAR, 'show')
+    rc, out = sh(APPEAR, 'show', timeout=8)
     try: return json.loads(out)
     except Exception: return {'mode': 'dark', 'wallpaper': 'mas', 'effects': True}
 
@@ -43,8 +43,8 @@ def T(ch, prop, title, desc, on=True, off=False, typ='bool'):
 def C(ch, prop, title, desc, opts, default=None):
     return dict(kind='choice', ch=ch, prop=prop, title=title, desc=desc, opts=opts, default=default if default is not None else opts[0][1])
 
-def R(title, desc, cmd):
-    return dict(kind='run', title=title, desc=desc, cmd=cmd)
+def R(title, desc, cmd, pkg=None):
+    return dict(kind='run', title=title, desc=desc, cmd=cmd, pkg=pkg)
 
 def P(title, desc, page):
     return dict(kind='page', title=title, desc=desc, page=page)
@@ -57,6 +57,10 @@ ZONES = ['UTC', 'Africa/Cairo', 'Africa/Lagos', 'America/Chicago', 'America/Los_
 CATS = [
  ('system', 'System', 'Display, sound, notifications, power', 'video-display-symbolic', [
    R('Display', 'Resolution, scale, several screens', ['xfce4-display-settings']),
+   dict(kind='cmdtoggle', title='Night light', desc='Warmer screen colors in the evening (needs redshift)',
+        get=['bash', '-c', 'test -e "$HOME/.config/mas/nightlight" && echo yes || echo no'], is_on=lambda o: o.strip() == 'yes',
+        on=['bash', '-c', 'mkdir -p "$HOME/.config/mas"; touch "$HOME/.config/mas/nightlight"; redshift -P -O 4000 >/dev/null 2>&1; true'],
+        off=['bash', '-c', 'rm -f "$HOME/.config/mas/nightlight"; redshift -x >/dev/null 2>&1; true']),
    R('Sound', 'Volume, output and input devices', ['pavucontrol']),
    T('xsettings', '/Net/EnableEventSounds', 'System sounds', 'Play a sound for alerts and events'),
    R('Notifications', 'Position, theme and timeout of pop-ups', ['xfce4-notifyd-config']),
@@ -67,17 +71,18 @@ CATS = [
    T('xfwm4', '/general/tile_on_move', 'Tile windows at screen edges', 'Drag a window to a side to fill half of the screen'),
    R('Task Manager', 'See and end running programs (Ctrl+Shift+Esc)', ['mas-taskmgr']),
    R('Storage', 'Browse your drives and files', ['mas-files', '/']),
+   R('Disks & partitions', 'Format drives and USB sticks, see disk health', ['gnome-disks']),
    P('About', 'MAS version and information', 'about')]),
  ('devices', 'Devices', 'Bluetooth, printers, mouse', 'input-keyboard-symbolic', [
    R('Mouse & touchpad', 'Speed, buttons, tap to click', ['xfce4-mouse-settings']),
    R('Keyboard', 'Repeat rate, layout', ['xfce4-keyboard-settings']),
    R('Keyboard shortcuts', 'Change or add shortcuts', ['xfce4-keyboard-settings']),
-   R('Bluetooth', 'Add and remove Bluetooth devices', ['blueman-manager']),
-   R('Printers & scanners', 'Add a printer', ['system-config-printer']),
+   R('Bluetooth', 'Add and remove Bluetooth devices', ['blueman-manager'], pkg='blueman'),
+   R('Printers & scanners', 'Add a printer', ['system-config-printer'], pkg='system-config-printer'),
    R('Removable drives & AutoPlay', 'What happens when you plug in a drive or a card', ['thunar-volman-settings']),
    R('Microphone & recording', 'Choose and test the input device', ['pavucontrol', '-t', '4'])]),
  ('mobile', 'Mobile devices', 'Link your Android, iPhone', 'phone-symbolic', [
-   R('Phone link', 'Share files, notifications and clipboard with your phone (KDE Connect)', ['kdeconnect-app']),
+   R('Phone link', 'Share files, notifications and clipboard with your phone (KDE Connect)', ['kdeconnect-app'], pkg='kdeconnect'),
    R('Android (soon)', 'Run Android apps - not available yet', ['true'])]),
  ('network', 'Network & Internet', 'Wi-Fi, airplane mode, VPN', 'network-wired-symbolic', [
    R('Wi-Fi & Ethernet', 'Connections and saved networks', ['nm-connection-editor']),
@@ -91,6 +96,20 @@ CATS = [
    P('Background', 'Pick a wallpaper or your own picture', 'personalize'),
    P('Fonts', 'Add your own fonts', 'fonts'),
    R('Taskbar', 'Buttons, clock and panel options', ['xfce4-panel', '--preferences']),
+   # bug 96: the taskbar was locked in place with no way to move it or resize its icons
+   dict(kind='cmdtoggle', title='Allow moving the taskbar', desc='Unlock the taskbar so you can drag it, resize it, or change where it sits',
+        get=['xfconf-query', '-c', 'xfce4-panel', '-p', '/panels/panel-1/position-locked'],
+        is_on=lambda o: o.strip() != 'true',
+        on=['xfconf-query', '-c', 'xfce4-panel', '-n', '-t', 'bool', '-p', '/panels/panel-1/position-locked', '-s', 'false'],
+        off=['xfconf-query', '-c', 'xfce4-panel', '-n', '-t', 'bool', '-p', '/panels/panel-1/position-locked', '-s', 'true']),
+   C('xfce4-panel', '/panels/panel-1/icon-size', 'Taskbar icon size', 'Size of the icons in the taskbar',
+     [('Small', 20), ('Normal', 26), ('Large', 32), ('Larger', 40)], 26),
+   # bug 98: xfce4-screensaver is installed but Settings had no page to set its lock timeout
+   dict(kind='cmdchoice', title='Lock screen after', desc='How long the computer sits idle before it locks itself',
+        get=['gsettings', 'get', 'org.xfce.screensaver', 'idle-activation-delay'],
+        opts=[('1 minute', '1'), ('5 minutes', '5'), ('10 minutes', '10'), ('30 minutes', '30'), ('Never', '0')],
+        setter=lambda v: ['bash', '-c', 'gsettings set org.xfce.screensaver idle-activation-delay %s && '
+                           'gsettings set org.xfce.screensaver idle-activation-enabled %s' % (v, 'false' if v == '0' else 'true')]),
    T('xfce4-desktop', '/desktop-icons/style', 'Show desktop icons', 'Icons for files and launchers on the desktop', on=2, off=0, typ='int'),
    T('xfwm4', '/general/use_compositing', 'Window effects', 'Shadows and smooth transparency (turn off on slow machines)'),
    T('xsettings', '/Gtk/EnableAnimations', 'Animations', 'Animate menus and buttons'),
@@ -116,7 +135,16 @@ CATS = [
    dict(kind='cmdchoice', title='Time zone', desc='Where you are', get=['timedatectl', 'show', '-p', 'Timezone', '--value'],
         opts=[(z, z) for z in ZONES], setter=lambda v: ['pkexec', 'timedatectl', 'set-timezone', v]),
    R('Keyboard layout', 'Add or change the typing language layout', ['xfce4-keyboard-settings']),
-   R('Region (language files)', 'Language packs are managed in the terminal', TERM + ['bash', '-c', 'localectl status; echo; read -n1 -p "Press a key..."'])]),
+   R('Region (language files)', 'Language packs are managed in the terminal', TERM + ['bash', '-c', 'localectl status; echo; read -n1 -p "Press a key..."']),
+   # bug 93: the clock's date/time format was fixed with no way to change it in Settings
+   dict(kind='cmdchoice', title='Time format', desc='How the clock shows the time',
+        get=['xfconf-query', '-c', 'xfce4-panel', '-p', '/plugins/plugin-14/digital-time-format'],
+        opts=[('12-hour (1:30 PM)', '%-l:%M %P'), ('24-hour (13:30)', '%H:%M')],
+        setter=lambda v: ['xfconf-query', '-c', 'xfce4-panel', '-n', '-t', 'string', '-p', '/plugins/plugin-14/digital-time-format', '-s', v]),
+   dict(kind='cmdchoice', title='Date format', desc='The order of day, month and year in the taskbar clock',
+        get=['xfconf-query', '-c', 'xfce4-panel', '-p', '/plugins/plugin-14/digital-date-format'],
+        opts=[('Day/Month/Year', '%d/%m/%Y'), ('Month/Day/Year', '%m/%d/%Y'), ('Year-Month-Day', '%Y-%m-%d')],
+        setter=lambda v: ['xfconf-query', '-c', 'xfce4-panel', '-n', '-t', 'string', '-p', '/plugins/plugin-14/digital-date-format', '-s', v])]),
  ('gaming', 'Gaming', 'Game Bar, captures, Game Mode', 'input-gaming-symbolic', [
    R('Steam', 'Install and open Steam (Flatpak)', ['flatpak', 'run', 'com.valvesoftware.Steam']),
    R('Game controllers', 'Test and calibrate gamepads in Wine', ['wine', 'control', 'joy.cpl']),
@@ -128,22 +156,26 @@ CATS = [
    T('xsettings', '/Net/CursorBlink', 'Blinking text cursor', 'Turn off if blinking bothers you'),
    T('xfwm4', '/general/zoom_desktop', 'Magnifier', 'Zoom the screen with Alt + mouse wheel'),
    R('Keyboard accessibility', 'Sticky keys, slow keys, bounce keys', ['xfce4-accessibility-settings']),
-   R('Screen reader', 'Orca reads the screen aloud', ['orca'])]),
+   R('Screen reader', 'Orca reads the screen aloud', ['orca'], pkg='orca')]),
  ('search', 'Search', 'Find my files, permissions', 'system-search-symbolic', [
    R('Search apps and files', 'Open the search window', ['mas-start', 'search']),
    R('Files', 'Open the file manager (Ctrl+H shows hidden items there)', ['mas-files'])]),
  ('privacy', 'Privacy', 'Location, camera, microphone', 'system-lock-screen-symbolic', [
    R('Microphone', 'Which input is used', ['pavucontrol', '-t', '4']),
-   dict(kind='action', title='Clear recent files', desc='Forget the list of recently opened files', button='Clear',
+   dict(kind='action', title='Clear recent files', desc='Forget the list of recently opened files', button='Clear', confirm='Forget the list of recently opened files?',
         cmd=['bash', '-c', 'rm -f "$HOME/.local/share/recently-used.xbel"']),
-   dict(kind='action', title='Clear thumbnail cache', desc='Free space used by picture previews', button='Clear',
+   dict(kind='action', title='Clear thumbnail cache', desc='Free space used by picture previews', button='Clear', confirm='Delete all saved picture previews? They are made again when needed.',
         cmd=['bash', '-c', 'rm -rf "$HOME/.cache/thumbnails"']),
-   dict(kind='action', title='Clear browser-independent cache', desc='Remove files in ~/.cache (programs rebuild them)', button='Clear',
-        cmd=['bash', '-c', 'find "$HOME/.cache" -mindepth 1 -maxdepth 1 ! -name mas -exec rm -rf {} +'])]),
+   dict(kind='action', title='Clear app cache', desc='Remove temporary files that programs keep in ~/.cache (they are made again). Saved logins and settings are not touched.', button='Clear',
+        confirm='Delete the temporary files of all programs in ~/.cache? Programs may start a little slower once.',
+        cmd=['bash', '-c', 'find "$HOME/.cache" -mindepth 1 -maxdepth 1 ! -name mas ! -name keyring ! -name BraveSoftware -exec rm -rf {} +'])]),
  ('update', 'Update & Security', 'MAS update, recovery, backup', 'software-update-available-symbolic', [
    P('MAS Update', 'Check now, see what is new, install', 'update'),
    R('Restore points', 'Go back to an earlier state of the system', ['mas-restore']),
    R('Recovery key', 'Make a new recovery key for your password', TERM + ['bash', '-c', 'sudo mas-recovery new --user "$USER"; echo; read -n1 -p "Press a key..."']),
+   # feature 113: authenticator-app recovery, with the recovery key above kept as a backup
+   R('Show QR / Make new QR', 'Set up (or replace) the authenticator app used to reset your password',
+     TERM + ['bash', '-c', 'sudo mas-recovery setup-totp --user "$USER"; echo; read -n1 -p "Press a key..."']),
    R('For developers: terminal', 'Open a terminal', ['xfce4-terminal'])]),
 ]
 PAGE_TITLES = {'personalize': 'Personalization', 'fonts': 'Fonts', 'update': 'MAS Update', 'about': 'About'}
@@ -332,7 +364,7 @@ class Settings(Gtk.Window):
         sc = Gtk.ScrolledWindow(); sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC); sc.add(w); return sc
 
     def open(self, name, push=True):
-        key = 'cat:' + name if name in [c[0] for c in CATS] else name
+        key = name if name in PAGE_TITLES else ('cat:' + name if name in [c[0] for c in CATS] else name)
         cur = self.stack.get_visible_child_name()
         if push and cur and cur != key: self.history.append(cur)
         self.stack.set_visible_child_name(key)
@@ -476,12 +508,41 @@ class Settings(Gtk.Window):
         elif k == 'run':
             if it['title'].startswith('Android'): return self.note(desc, 'Not available yet')
             if start(it['cmd']): self.note(desc, 'Opening...')
+            elif it.get('pkg'):
+                # not installed: offer to install it (needs internet); the terminal shows what happens
+                if self.ask('"%s" is not installed. Install it now? (needs internet and your password)' % it['title']):
+                    start(['xfce4-terminal', '-x', 'bash', '-c', 'sudo pacman -S --needed --noconfirm %s; echo; read -rp "Press Enter to close" _' % it['pkg']])
+                    self.note(desc, 'Installing...')
+                else: self.note(desc, 'Not installed')
             else: self.note(desc, 'Not installed on this system')
         elif k == 'action':
-            sh(*it['cmd']); self.note(desc, 'Done')
+            if it.get('confirm') and not self.ask(it['confirm']): return
+            self.note(desc, 'Working...')
+            def work():
+                rc, _out = sh(*it['cmd'], timeout=60)
+                GLib.idle_add(self.note, desc, 'Done' if rc == 0 else 'Failed')
+            threading.Thread(target=work, daemon=True).start()
+
+    def ask(self, text):
+        d = Gtk.MessageDialog(transient_for=self.get_toplevel() if hasattr(self, 'get_toplevel') else None, modal=True,
+                              message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.YES_NO, text=text)
+        r = d.run(); d.destroy()
+        return r == Gtk.ResponseType.YES
 
     def note(self, lab, text):
-        old = lab.get_text(); lab.set_text(text); GLib.timeout_add(1800, lambda: (lab.set_text(old), False)[1])
+        if not hasattr(lab, '_mas_orig_text'):
+            lab._mas_orig_text = lab.get_text()          # only remember the real original, not a previous "Done"/"Working..."
+        pending = getattr(lab, '_mas_restore_id', None)
+        if pending:
+            GLib.source_remove(pending)
+        lab.set_text(text)
+        def restore():
+            lab.set_text(lab._mas_orig_text)
+            del lab._mas_orig_text
+            lab._mas_restore_id = None
+            return False
+        lab._mas_restore_id = GLib.timeout_add(1800, restore)
+        return False
 
     def load_toggle(self, it, sw):
         def work():
@@ -570,8 +631,9 @@ class Settings(Gtk.Window):
 
     def run_async(self, *cmd, done=None):
         def work():
-            sh(*cmd)
-            if done: GLib.idle_add(done)
+            try: sh(*cmd, timeout=30)      # never wait forever (e.g. when the desktop session is not ready)
+            finally:
+                if done: GLib.idle_add(done)
         threading.Thread(target=work, daemon=True).start()
 
     def on_mode(self, btn, mode):

@@ -44,6 +44,7 @@ get_admin() {
     if printf '%s\n' "$pw" | $SUDO -S -v 2>/dev/null; then return 0; fi
     sorry "That password is not right."
   done
+  sorry "Too many wrong tries. Close this window and open Accounts again to try once more."
   return 1
 }
 
@@ -66,7 +67,9 @@ create_account() {
   while true; do
     p1="$(ask_secret "Password for '$name' (leave empty for no password):")" || return 0
     if [[ -z "$p1" ]]; then
-      if ask_yes "Create '$name' with NO password?"; then break; else continue; fi
+      # the safe answer ("Set a password") is the default button; a passwordless account needs a deliberate click
+      if zenity --question --no-wrap --title "$TITLE" --ok-label "Set a password" --cancel-label "No password (not safe)" \
+           --text "An account without a password lets anyone who can reach this computer sign in as '$name'."$'\n\n'"Set a password?"; then continue; else break; fi
     fi
     p2="$(ask_secret "Type the same password again:")" || return 0
     if [[ "$p1" == "$p2" ]]; then break; fi
@@ -126,7 +129,9 @@ delete_account() {
   fi
   $SUDO /usr/local/bin/mas-passwordless remove "$target"
   if [[ "$target" == "$DEFAULT" ]]; then
-    $SUDO rm -f "$GATE" /etc/sudoers.d/mas-default-open /etc/sddm.conf.d/mas-default-autologin.conf
+    $SUDO rm -f "$GATE" /etc/sudoers.d/mas-default-open /etc/sudoers.d/mas-live /etc/sddm.conf.d/mas-default-autologin.conf
+    # automatic sign-in as "mas" must go too, otherwise the login screen tries to sign in a deleted account
+    if $SUDO grep -qi "^User=$DEFAULT\$" /etc/sddm.conf.d/autologin.conf 2>/dev/null; then $SUDO rm -f /etc/sddm.conf.d/autologin.conf; fi
   fi
   if $SUDO grep -q "\"user\": \"$target\"" "$RECSTORE" 2>/dev/null; then
     $SUDO rm -f "$RECSTORE"

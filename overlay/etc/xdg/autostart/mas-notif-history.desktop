@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=MAS notification history
+Exec=/usr/local/bin/mas-notif-history
+NoDisplay=true
+OnlyShowIn=XFCE;
+X-GNOME-Autostart-Delay=3

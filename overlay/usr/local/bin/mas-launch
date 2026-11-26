@@ -1,9 +1,34 @@
 #!/bin/bash
-# mas-launch PROGRAM [ARGS...] - starts a program with the busy pointer, and ignores a second click on the same thing within 3 seconds.
+# mas-launch [--no-busy] PROGRAM [ARGS...]
+# Starts a program with the busy pointer (only for programs that open a window), ignores an accidental double click
+# within 1.5 seconds, and tells the user when the program is not installed.
+nobusy=0
+[[ ${1:-} == --no-busy ]] && { nobusy=1; shift; }
 [[ $# -gt 0 ]] || exit 0
-dir="${XDG_RUNTIME_DIR:-/tmp}"; key="$dir/mas-launch-$(printf '%s' "$*" | md5sum | cut -c1-16)"
-now=$(date +%s)
-if [[ -f $key ]]; then last=$(stat -c %Y "$key" 2>/dev/null || echo 0); (( now - last < 3 )) && exit 0; fi
-touch "$key"
-command -v mas-busy >/dev/null 2>&1 && { mas-busy >/dev/null 2>&1 & disown; }
+prog="$1"
+
+# the program must exist - otherwise say so (it used to fail silently)
+if ! command -v "$prog" >/dev/null 2>&1 && [[ ! -x $prog ]]; then
+  msg="\"$(basename "$prog")\" is not installed on this PC."
+  if command -v notify-send >/dev/null 2>&1; then notify-send -i dialog-warning "MAS" "$msg" >/dev/null 2>&1 &
+  elif command -v zenity >/dev/null 2>&1; then zenity --warning --no-markup --title=MAS --text="$msg" >/dev/null 2>&1 &
+  fi
+  exit 127
+fi
+
+# actions that open no window: no busy pointer, no double-click guard
+case "$(basename "$prog")" in
+  mas-appearance|systemctl|loginctl|xfce4-session-logout|xfdesktop|xfce4-screensaver-command|notify-send|rm|gsettings|xfconf-query) nobusy=1 ;;
+esac
+
+if (( ! nobusy )); then
+  dir="${XDG_RUNTIME_DIR:-/tmp}"; key="$dir/mas-launch-$(printf '%s' "$*" | md5sum | cut -c1-16)"
+  now_ms=$(( $(date +%s%N) / 1000000 ))
+  if [[ -f $key ]]; then
+    last=$(stat -c %.9Y "$key" 2>/dev/null || echo 0); last=${last/./}
+    (( now_ms - last / 1000000 < 1500 )) && exit 0
+  fi
+  touch "$key"
+  command -v mas-busy >/dev/null 2>&1 && { mas-busy >/dev/null 2>&1 & disown; }
+fi
 exec "$@"

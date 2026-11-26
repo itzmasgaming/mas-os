@@ -12,12 +12,110 @@ if [[ -d "$HOME/Desktop" ]]; then
     gio set "$f" metadata::trusted true >/dev/null 2>&1
   done
 fi
-if [[ ! -e "$HOME/.config/mas/wine-ready" ]] && command -v wineboot >/dev/null 2>&1; then
-  mkdir -p "$HOME/.config/mas"
-  ( WINEDEBUG=-all wineboot -u >/dev/null 2>&1 && touch "$HOME/.config/mas/wine-ready" ) &
+# standard folders (Documents, Downloads, Pictures, Music, Videos), made once per account
+if [[ ! -e "$HOME/.config/mas/user-dirs-made" ]]; then
+  command -v xdg-user-dirs-update >/dev/null 2>&1 && xdg-user-dirs-update >/dev/null 2>&1
+  for d in Desktop Documents Downloads Music Pictures Videos; do mkdir -p "$HOME/$d" 2>/dev/null; done
+  mkdir -p "$HOME/.config/mas" && : > "$HOME/.config/mas/user-dirs-made"
 fi
-# Ctrl+Shift+Esc opens Task Manager
+# bug 97: this used to retry at every single login forever if wineboot kept failing, burning CPU
+# for minutes each time with no way to stop it. Give up after 3 failed logins and stay quiet.
+WINE_FAILS="$HOME/.config/mas/wine-fail-count"
+if [[ ! -e "$HOME/.config/mas/wine-ready" ]] && [[ ! -e "$HOME/.config/mas/wine-gave-up" ]] && command -v wineboot >/dev/null 2>&1; then
+  mkdir -p "$HOME/.config/mas"
+  ( if WINEDEBUG=-all wineboot -u >/dev/null 2>&1; then
+      touch "$HOME/.config/mas/wine-ready"; rm -f "$WINE_FAILS"
+    else
+      n=0; [[ -f "$WINE_FAILS" ]] && n="$(cat "$WINE_FAILS" 2>/dev/null)"; n="${n:-0}"
+      n=$((n + 1))
+      if (( n >= 3 )); then
+        : > "$HOME/.config/mas/wine-gave-up"
+        command -v notify-send >/dev/null 2>&1 && notify-send -i mas-windows "MAS" \
+          "Windows compatibility could not be set up after $n tries and will not be retried automatically. Open a Windows program to try again by hand." >/dev/null 2>&1
+      else
+        echo "$n" > "$WINE_FAILS"
+      fi
+    fi
+  ) &
+fi
+# Night light (Settings > System) stays on after login
+[[ -e "$HOME/.config/mas/nightlight" ]] && command -v redshift >/dev/null 2>&1 && redshift -P -O 4000 >/dev/null 2>&1 &
+
 if command -v xfconf-query >/dev/null 2>&1; then
-  xfconf-query -c xfce4-keyboard-shortcuts -n -t string -p '/commands/custom/<Primary><Shift>Escape' -s mas-taskmgr >/dev/null 2>&1
+  # bug 90: these used to be set again at EVERY login, silently undoing any custom shortcut you chose
+  # for the same key. Only set a shortcut the first time it has never been configured at all.
+  set_shortcut_once() {  # key command
+    xfconf-query -c xfce4-keyboard-shortcuts -p "/commands/custom/$1" >/dev/null 2>&1 && return 0
+    xfconf-query -c xfce4-keyboard-shortcuts -n -t string -p "/commands/custom/$1" -s "$2" >/dev/null 2>&1
+  }
+  set_shortcut_once '<Primary><Shift>Escape' mas-taskmgr                 # Task Manager
+  set_shortcut_once 'Print' xfce4-screenshooter                         # Screenshot
+  # bug 88: the Super (Windows) key opened nothing at all
+  set_shortcut_once 'Super_L' 'mas-start toggle'
+  # bug 89: none of the usual Windows shortcuts existed
+  set_shortcut_once '<Super>e' /usr/local/bin/mas-files                 # Win+E: Files
+  set_shortcut_once '<Super>d' 'xfdesktop --toggle-show-desktop'        # Win+D: show desktop
+  set_shortcut_once '<Super>l' xflock4                                  # Win+L: lock
+  set_shortcut_once '<Super>r' 'xfce4-appfinder --collapsed'            # Win+R: run dialog
+  set_shortcut_once '<Super>i' /usr/local/bin/mas-settings               # Win+I: Settings
+
+  # bugs 92/94/95/93: an account that already existed before this update will not get a skeleton
+  # panel replay, so add the new taskbar pieces here instead, once, the same safe way mas-searchbar
+  # already adds its own panel plugins (xfconf-query, never overwriting the whole panel.xml - that
+  # would also throw away anything the person has already customized).
+  if [[ ! -e "$HOME/.config/mas/panel-v2-done" ]]; then
+    mkdir -p "$HOME/.config/mas"
+    have_plugin() { xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids 2>/dev/null | while read -r id; do
+                      xfconf-query -c xfce4-panel -p "/plugins/plugin-$id" 2>/dev/null | grep -qx "$1" && { echo yes; break; }
+                    done; }
+    max_id="$(xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids 2>/dev/null | sort -n | tail -1)"
+    if [[ "$max_id" =~ ^[0-9]+$ ]]; then
+      new_ids=()
+      if [[ "$(have_plugin showdesktop)" != yes ]]; then           # bug 92
+        n=$((max_id + 1)); xfconf-query -c xfce4-panel -n -t string -p "/plugins/plugin-$n" -s showdesktop >/dev/null 2>&1
+        new_ids+=("$n"); max_id=$n
+      fi
+      if [[ "$(have_plugin xfce4-xkb-plugin)" != yes ]]; then      # bug 94
+        n=$((max_id + 1)); xfconf-query -c xfce4-panel -n -t string -p "/plugins/plugin-$n" -s xfce4-xkb-plugin >/dev/null 2>&1
+        xfconf-query -c xfce4-panel -n -t uint -p "/plugins/plugin-$n/display-type" -s 1 >/dev/null 2>&1
+        new_ids+=("$n"); max_id=$n
+      fi
+      if [[ ! -e "$HOME/.config/xfce4/panel/launcher-mas-notif" ]]; then   # bug 95
+        n=$((max_id + 1))
+        mkdir -p "$HOME/.config/xfce4/panel/launcher-$n"
+        cp /etc/skel/.config/xfce4/panel/launcher-21/21.desktop "$HOME/.config/xfce4/panel/launcher-$n/$n.desktop" 2>/dev/null
+        xfconf-query -c xfce4-panel -n -t string -p "/plugins/plugin-$n" -s launcher >/dev/null 2>&1
+        xfconf-query -c xfce4-panel -p "/plugins/plugin-$n/items" -n -a -t string -s "$n.desktop" >/dev/null 2>&1
+        new_ids+=("$n"); max_id=$n
+        : > "$HOME/.config/xfce4/panel/launcher-mas-notif"    # marker: this launcher number is already ours
+      fi
+      if [[ ${#new_ids[@]} -gt 0 ]]; then
+        args=(-c xfce4-panel -p /panels/panel-1/plugin-ids -a)
+        for i in "${new_ids[@]}"; do args+=(-t int -s "$i"); done
+        xfconf-query "${args[@]}" >/dev/null 2>&1
+        xfce4-panel -r >/dev/null 2>&1 || true
+      fi
+    fi
+    # bug 93: only touch the clock format if it is still exactly the old buggy default - never
+    # override a format the person already chose for themselves.
+    cur="$(xfconf-query -c xfce4-panel -p /plugins/plugin-14/digital-time-format 2>/dev/null)"
+    [[ "$cur" == "%l:%M %P" ]] && xfconf-query -c xfce4-panel -n -t string -p /plugins/plugin-14/digital-time-format -s '%-l:%M %P' >/dev/null 2>&1
+    : > "$HOME/.config/mas/panel-v2-done"
+  fi
+
+  # bug 91: desktop icons added by this update, for accounts that already existed
+  if [[ -d "$HOME/Desktop" && ! -e "$HOME/.config/mas/desktop-icons-v2-done" ]]; then
+    for f in "This PC.desktop" "Recycle Bin.desktop" "Settings.desktop" "Task Manager.desktop"; do
+      if [[ ! -e "$HOME/Desktop/$f" ]] && cp "/etc/skel/Desktop/$f" "$HOME/Desktop/$f" 2>/dev/null; then
+        chmod u+x "$HOME/Desktop/$f" 2>/dev/null
+        gio set "$HOME/Desktop/$f" metadata::trusted true >/dev/null 2>&1
+      fi
+    done
+    # bug 99: rename the old space-containing filename if this account still has it
+    if [[ -e "$HOME/Desktop/Restore points.desktop" && ! -e "$HOME/Desktop/Restore-points.desktop" ]]; then
+      mv "$HOME/Desktop/Restore points.desktop" "$HOME/Desktop/Restore-points.desktop" 2>/dev/null
+    fi
+    : > "$HOME/.config/mas/desktop-icons-v2-done"
+  fi
 fi
 exec /usr/local/bin/mas-appearance apply

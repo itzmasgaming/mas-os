@@ -7,6 +7,7 @@
   mas-fonts remove FILE        remove one of them
 """
 import json, os, shutil, subprocess, sys
+from xml.sax.saxutils import escape as _esc
 
 DIR = os.environ.get('MAS_FONT_DIR', os.path.expanduser('~/.local/share/fonts/MAS'))
 EXT = ('.ttf', '.otf', '.ttc', '.otc')
@@ -35,11 +36,30 @@ def install(files):
             if not name.lower().endswith(EXT): raise ValueError('not a font file (use .ttf .otf .ttc .otc)')
             if os.path.getsize(f) > MAX: raise ValueError('file too big')
             if not families(f): raise ValueError('not a valid font')
-            dst = os.path.join(DIR, name); n = 2
-            while os.path.exists(dst) and not os.path.samefile(f, dst) if os.path.exists(dst) else False:
-                b, e = os.path.splitext(name); dst = os.path.join(DIR, f'{b} ({n}){e}'); n += 1
-            if not (os.path.exists(dst) and os.path.samefile(f, dst)):
-                shutil.copyfile(f, dst); os.chmod(dst, 0o644)
+            # Pick the destination name atomically (O_CREAT|O_EXCL), so two fonts
+            # installed at once with the same filename can never overwrite each other -
+            # the kernel guarantees only one of them can claim a given candidate name.
+            b, e = os.path.splitext(name)
+            dst = None
+            n = 1
+            while dst is None:
+                candidate = os.path.join(DIR, name if n == 1 else f'{b} ({n}){e}')
+                try:
+                    fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                except FileExistsError:
+                    if os.path.samefile(f, candidate):
+                        dst = candidate  # re-installing the exact same file; nothing to copy
+                    else:
+                        n += 1
+                    continue
+                try:
+                    with os.fdopen(fd, 'wb') as out_f, open(f, 'rb') as in_f:
+                        shutil.copyfileobj(in_f, out_f)
+                except Exception:
+                    try: os.remove(candidate)
+                    except OSError: pass
+                    raise
+                dst = candidate
             ok.append((name, families(dst)))
         except Exception as e:
             bad.append((name, str(e)))
@@ -63,8 +83,11 @@ def remove(path):
     os.remove(path); refresh(); return 0
 
 
-def zen(kind, text):
-    subprocess.run(['zenity', f'--{kind}', '--no-wrap', '--title', 'Fonts', '--text', text], capture_output=True)
+def zen(kind, text, markup=False):
+    args = ['zenity', f'--{kind}', '--no-wrap', '--title', 'Fonts', '--text', text]
+    if not markup:
+        args.insert(1, '--no-markup')
+    subprocess.run(args, capture_output=True)
 
 
 def main(argv):
@@ -77,8 +100,10 @@ def main(argv):
     if cmd in ('install', 'open') and files:
         if cmd == 'open':
             fam = ', '.join(sum([families(f) for f in files], [])[:3]) or os.path.basename(files[0])
+            # Family/file names can contain & or < - escape them so they don't break
+            # zenity's Pango markup (the dialog would otherwise fail to show at all).
             if subprocess.run(['zenity', '--question', '--no-wrap', '--title', 'Fonts', '--ok-label', 'Install', '--cancel-label', 'Cancel',
-                               '--text', f'Install the font\n<b>{fam}</b> ?']).returncode != 0:
+                               '--text', f'Install the font\n<b>{_esc(fam)}</b> ?']).returncode != 0:
                 return 0
         ok, bad = install(files)
         if cmd == 'open':

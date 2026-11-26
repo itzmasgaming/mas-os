@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Settings
+Comment=
+Exec=/usr/local/bin/mas-launch /usr/local/bin/mas-settings
+Icon=mas-settings
+Terminal=false
+StartupNotify=false

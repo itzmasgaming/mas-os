@@ -6,13 +6,14 @@
   mas-appearance mode dark|light
   mas-appearance wallpaper mas|mountains|midnight|aurora|/path/to/picture
   mas-appearance effects on|off   rounded corners and shadows (turn off on very slow computers)
+  mas-appearance cursor NAME      set cursor theme (kept across logins, default Adwaita)
   mas-appearance show             print the current choice
 """
 import json, os, re, subprocess, sys, time
 
 SHARE = os.environ.get('MAS_SHARE', '/usr/share/mas')
 CONF = os.path.join(os.environ.get('XDG_CONFIG_HOME', os.path.expanduser('~/.config')), 'mas', 'appearance.json')
-DEFAULT = {'mode': 'dark', 'wallpaper': 'mas', 'custom': '', 'effects': True}
+DEFAULT = {'mode': 'dark', 'wallpaper': 'mas', 'custom': '', 'effects': True, 'cursor': 'Adwaita'}
 BUILTIN = ('mas', 'mountains', 'midnight', 'aurora')
 
 
@@ -34,7 +35,7 @@ def save(d):
 
 def run(*a):
     try:
-        return subprocess.run(a, capture_output=True, text=True, timeout=20)
+        return subprocess.run(a, capture_output=True, text=True, timeout=8)
     except Exception:
         return None
 
@@ -42,6 +43,16 @@ def run(*a):
 def xq(channel, prop, typ, val):
     r = run('xfconf-query', '-c', channel, '-p', prop, '-n', '-t', typ, '-s', str(val))
     return bool(r and r.returncode == 0)
+
+
+def dbus_available():
+    """Quick, non-blocking check for whether a session bus is even reachable, so we
+    don't spend a full retry loop (each call already timeout-capped, but still adding
+    up to a long wait) when there plainly is no dbus session to talk to."""
+    if os.environ.get('DBUS_SESSION_BUS_ADDRESS'):
+        return True
+    runtime_dir = os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
+    return os.path.exists(os.path.join(runtime_dir, 'bus'))
 
 
 def wallpaper_path(d):
@@ -59,22 +70,20 @@ def set_wallpaper(img):
     if r and r.stdout:
         names = [l.split()[0] for l in r.stdout.splitlines() if ' connected' in l]
     n = 0
-    props = []
+    bases = set()
     r = run('xfconf-query', '-c', 'xfce4-desktop', '-l')
     if r and r.stdout:
-        props = [p for p in r.stdout.splitlines() if p.endswith('/last-image')]
-    for p in props:
-        if xq('xfce4-desktop', p, 'string', img): n += 1
-        base = p.rsplit('/', 1)[0]
+        for p in r.stdout.splitlines():
+            if p.endswith('/last-image'):
+                bases.add(p.rsplit('/', 1)[0])
+    # only guess monitor keys for monitors not already covered by an existing property above
+    guessed = [f'monitor{i}' for i in range(max(1, len(names)))] + [f'monitor{m}' for m in names]
+    for k in guessed:
+        bases.add(f'/backdrop/screen0/{k}/workspace0')
+    for base in bases:
+        if xq('xfce4-desktop', base + '/last-image', 'string', img): n += 1
         xq('xfce4-desktop', base + '/image-style', 'int', 5)
         xq('xfce4-desktop', base + '/color-style', 'int', 0)
-    keys = [f'monitor{i}' for i in range(max(1, len(names)))] + [f'monitor{m}' for m in names]
-    for k in keys:
-        base = f'/backdrop/screen0/{k}/workspace0'
-        if xq('xfce4-desktop', base + '/last-image', 'string', img):
-            n += 1
-            xq('xfce4-desktop', base + '/image-style', 'int', 5)
-            xq('xfce4-desktop', base + '/color-style', 'int', 0)
     xq('xfce4-desktop', '/backdrop/single-workspace-mode', 'bool', 'true')
     xq('xfce4-desktop', '/backdrop/single-workspace-number', 'int', 0)
     run('xfdesktop', '--reload')
@@ -96,19 +105,27 @@ def clamp_panel():
     try: cur = int(q.stdout.strip())
     except Exception: return
     if cur > mx:
+        print(f'mas-appearance: screen is small, taskbar size clamped to {mx}px (was {cur}px)', file=sys.stderr)
         xq('xfce4-panel', '/panels/panel-1/size', 'uint', mx)
         xq('xfce4-panel', '/panels/panel-1/icon-size', 'uint', max(16, mx // 2))
 
 
 def apply(d, wait=False):
     name = 'MAS-' + d['mode'].capitalize()
-    for _ in range(15 if wait else 1):
-        if run('xfconf-query', '-c', 'xsettings', '-l') and run('xfconf-query', '-c', 'xsettings', '-l').returncode == 0:
-            break
-        time.sleep(2)
+    # Every external call below already has its own timeout (see run()), so nothing can
+    # hang forever - but without a session bus at all, looping here just wastes time
+    # (up to 15 timed-out calls) before giving up, so skip straight past it.
+    if wait and dbus_available():
+        for _ in range(15):
+            r = run('xfconf-query', '-c', 'xsettings', '-l')
+            if r and r.returncode == 0:
+                break
+            time.sleep(2)
+    elif wait:
+        time.sleep(2)  # short grace period only; no dbus session to wait for
     xq('xsettings', '/Net/ThemeName', 'string', name)
     xq('xsettings', '/Net/IconThemeName', 'string', name)
-    xq('xsettings', '/Gtk/CursorThemeName', 'string', 'Adwaita')
+    xq('xsettings', '/Gtk/CursorThemeName', 'string', d.get('cursor', 'Adwaita'))
     xq('xfwm4', '/general/theme', 'string', name)
     xq('xfwm4', '/general/title_alignment', 'string', 'left')
     xq('xfwm4', '/general/button_layout', 'string', '|HMC')
@@ -119,10 +136,13 @@ def apply(d, wait=False):
     run('gsettings', 'set', 'org.gnome.desktop.interface', 'color-scheme', 'prefer-dark' if d['mode'] == 'dark' else 'prefer-light')
     clamp_panel()
     img = wallpaper_path(d)
-    for _ in range(12 if wait else 1):
-        if set_wallpaper(img) > 0:
-            break
-        time.sleep(3)
+    if wait and dbus_available():
+        for _ in range(12):
+            if set_wallpaper(img) > 0:
+                break
+            time.sleep(3)
+    else:
+        set_wallpaper(img)
 
 
 def main(argv):
@@ -143,6 +163,8 @@ def main(argv):
         save(d); apply(d)
     elif cmd == 'effects' and len(argv) > 2 and argv[2] in ('on', 'off'):
         d['effects'] = argv[2] == 'on'; save(d); apply(d)
+    elif cmd == 'cursor' and len(argv) > 2:
+        d['cursor'] = argv[2]; save(d); apply(d)
     elif cmd == 'show':
         print(json.dumps(d))
     else:

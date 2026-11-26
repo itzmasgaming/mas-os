@@ -1,0 +1,330 @@
+#!/usr/bin/python3
+"""mas-searchbar - the real "Type here to search" box in the taskbar, right after the Start and Search buttons.
+
+It is a small window that sits on the taskbar in the free space that four empty (invisible) launcher buttons make.
+You type directly into it (it is a real text box, not a button) and a results popup opens above the taskbar with
+live app/settings/file results, the same as the Start menu's search. Runs at login
+(etc/xdg/autostart/mas-searchbar.desktop).
+
+  (bug 17: this used to be a plain button that only opened mas-start; typing happened nowhere in the taskbar itself)
+"""
+import fcntl, importlib.util, os, subprocess, sys, threading
+
+import gi
+gi.require_version('Gtk', '3.0'); gi.require_version('Gdk', '3.0')
+from gi.repository import Gtk, Gdk, GLib, Gio
+
+SPACERS = (15, 16, 17, 18)                    # plugin numbers of the empty launchers that make room for the box
+BLANK = '/usr/share/mas/blank.png'
+START = '/usr/local/bin/mas-start'
+MAS_LAUNCH = '/usr/local/bin/mas-launch'
+MAS_SETTINGS = os.environ.get('MAS_SETTINGS', '/usr/local/bin/mas-settings')
+HOME = os.path.expanduser('~')
+MAX_APPS = 6
+MAX_FILES = 5
+
+
+def xq(*a, timeout=5):
+    try:
+        r = subprocess.run(('xfconf-query', '-c', 'xfce4-panel') + a, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout
+    except Exception:
+        return 1, ''
+
+
+def ensure_spacers():
+    """Make room in the taskbar: four invisible launchers after the Search button (done once per account)."""
+    if xq('-p', '/plugins/plugin-%d' % SPACERS[0])[0] == 0:
+        return False
+    rc, out = xq('-p', '/panels/panel-1/plugin-ids')
+    if rc != 0: return False
+    ids = [int(l) for l in out.splitlines() if l.strip().isdigit()]
+    if 2 not in ids: return False
+    for n in SPACERS:
+        d = os.path.join(HOME, '.config/xfce4/panel/launcher-%d' % n); os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, '%d.desktop' % n), 'w') as f:
+            f.write('[Desktop Entry]\nVersion=1.0\nType=Application\nName=Search\nExec=%s search\nIcon=%s\nTerminal=false\nStartupNotify=false\n' % (START, BLANK))
+        xq('-p', '/plugins/plugin-%d' % n, '-n', '-t', 'string', '-s', 'launcher')
+        xq('-p', '/plugins/plugin-%d/items' % n, '-n', '-a', '-t', 'string', '-s', '%d.desktop' % n)
+        xq('-p', '/plugins/plugin-%d/disable-tooltips' % n, '-n', '-t', 'bool', '-s', 'true')
+    new = []
+    for i in ids:
+        new.append(i)
+        if i == 2: new += [n for n in SPACERS if n not in ids]
+    args = ['-p', '/panels/panel-1/plugin-ids', '-a']
+    for i in new: args += ['-t', 'int', '-s', str(i)]
+    xq(*args)
+    subprocess.Popen(['xfce4-panel', '-r'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    return True
+
+
+def panel_geometry():
+    """(x, y, w, h) of the taskbar window on the screen, or None."""
+    try:
+        from Xlib import display as xd, Xatom
+        d = xd.Display(); root = d.screen().root
+        p = root.get_full_property(d.intern_atom('_NET_CLIENT_LIST'), Xatom.WINDOW)
+        found = None
+        for wid in (p.value if p else []):
+            w = d.create_resource_object('window', wid)
+            try:
+                cls = w.get_wm_class() or ()
+                if 'xfce4-panel' not in cls: continue
+                g = w.get_geometry(); c = w.translate_coords(root, 0, 0)
+                found = (-c.x, -c.y, g.width, g.height); break
+            except Exception:
+                continue
+        d.close()
+        return found
+    except Exception:
+        return None
+
+
+def notify_fail(msg):
+    try:
+        subprocess.Popen(['notify-send', '-i', 'dialog-warning', 'MAS', msg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def launch(cmd):
+    if not cmd: return
+    import shutil
+    if shutil.which(cmd[0]) is None and not os.path.exists(cmd[0]):
+        notify_fail('"%s" is not installed on this PC.' % os.path.basename(cmd[0]))
+        return
+    try:
+        subprocess.Popen(([MAS_LAUNCH] if os.path.exists(MAS_LAUNCH) else []) + list(cmd), start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as e:
+        notify_fail('Could not open "%s": %s' % (os.path.basename(cmd[0]), e))
+
+
+def load_settings_index():
+    """Same approach as mas-start: read mas-settings' own catalogue so every real settings row is searchable."""
+    rows = []
+    try:
+        spec = importlib.util.spec_from_file_location('mas_settings_catalog', MAS_SETTINGS)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for key, cat_title, cat_desc, icon, items in mod.CATS:
+            for it in items:
+                title = it.get('title', '')
+                if not title: continue
+                page = it['page'] if it.get('kind') == 'page' else key
+                kw = ' '.join([title, it.get('desc', ''), cat_title, cat_desc])
+                rows.append((title, kw, icon, [MAS_SETTINGS, page]))
+    except Exception:
+        pass
+    return rows
+
+
+class Results(Gtk.Window):
+    """The live results popup that opens above the taskbar entry while you type."""
+    def __init__(self, entry_win):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.entry_win = entry_win
+        self.set_decorated(False); self.set_skip_taskbar_hint(True); self.set_skip_pager_hint(True)
+        self.set_resizable(False); self.set_type_hint(Gdk.WindowTypeHint.POPUP_MENU)
+        self.get_style_context().add_class('mas-searchbar-results')
+        css = Gtk.CssProvider()
+        css.load_from_data(b".mas-searchbar-results { background-color: @theme_bg_color; border-radius: 10px; }")
+        Gtk.StyleContext.add_provider_for_screen(self.get_screen(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.list = Gtk.ListBox(); self.list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.list.connect('row-activated', lambda lb, row: self.run_row(row))
+        sc = Gtk.ScrolledWindow(); sc.set_min_content_width(380); sc.set_max_content_width(380)
+        sc.set_min_content_height(0); sc.set_max_content_height(320); sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc.add(self.list)
+        frame = Gtk.Frame(); frame.set_shadow_type(Gtk.ShadowType.ETCHED_OUT); frame.add(sc)
+        self.add(frame)
+        self.settings_index = load_settings_index()
+        self.search_gen = 0
+        self.last_app_hits = []
+        self.last_settings_hits = []
+        self.last_file_hits = []
+
+    def place_above(self, x, y, w):
+        self.move(x, max(0, y - self.get_allocated_height()))
+
+    def start_search(self, q):
+        self.search_gen += 1
+        gen = self.search_gen
+        if not q:
+            self.hide(); return
+        hits = []
+        for ai in Gio.AppInfo.get_all():
+            if not ai.should_show(): continue
+            name = ai.get_display_name() or ''
+            hay = (name + ' ' + (ai.get_description() or '') + ' ' + ' '.join(getattr(ai, 'get_keywords', lambda: [])() or [])).lower()
+            if q in hay:
+                hits.append((0 if name.lower().startswith(q) else 1, name, 'App', ai.get_icon(), ('app', ai)))
+        hits.sort(key=lambda h: (h[0], h[1].lower()))
+        self.last_app_hits = hits[:MAX_APPS]
+        self.last_settings_hits = []
+        for t, kw, icon, cmd in self.settings_index:
+            if q in (t + ' ' + kw).lower():
+                self.last_settings_hits.append((2, t, 'Setting', Gio.ThemedIcon.new(icon), ('cmd', cmd)))
+        self.last_file_hits = []
+        self.render()
+        if len(q) >= 2:
+            threading.Thread(target=self._file_search, args=(q, gen), daemon=True).start()
+
+    def _file_search(self, q, gen):
+        home = os.path.expanduser('~'); n = 0; files = []
+        try:
+            for base, dirs, fs in os.walk(home):
+                if gen != self.search_gen: return
+                dirs[:] = [d for d in dirs if not d.startswith('.')]
+                if base[len(home):].count('/') >= 4: dirs[:] = []
+                for f in fs + dirs:
+                    n += 1
+                    if q in f.lower() and not f.startswith('.'):
+                        files.append(os.path.join(base, f))
+                if n > 6000 or len(files) >= MAX_FILES: break
+        except Exception:
+            pass
+        rows = []
+        for p in files[:MAX_FILES]:
+            ic = Gio.content_type_get_icon(Gio.content_type_guess(p, None)[0])
+            rows.append((3, os.path.basename(p), p.replace(home, '~'), ic, ('file', p)))
+        GLib.idle_add(self._file_search_done, gen, rows)
+
+    def _file_search_done(self, gen, rows):
+        if gen != self.search_gen: return False
+        self.last_file_hits = rows
+        self.render()
+        return False
+
+    def render(self):
+        for r in self.list.get_children(): self.list.remove(r)
+        rows = self.last_app_hits + self.last_settings_hits + self.last_file_hits
+        for _, name, kind, icon, act in rows:
+            row = Gtk.ListBoxRow(); row.act = act
+            h = Gtk.Box(spacing=10, margin=6)
+            img = Gtk.Image.new_from_gicon(icon, Gtk.IconSize.LARGE_TOOLBAR) if icon else Gtk.Image.new_from_icon_name('application-x-executable', Gtk.IconSize.LARGE_TOOLBAR)
+            h.pack_start(img, False, False, 0)
+            v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            v.pack_start(Gtk.Label(label=name, xalign=0), False, False, 0)
+            s = Gtk.Label(label=kind, xalign=0); s.get_style_context().add_class('mas-sub'); v.pack_start(s, False, False, 0)
+            h.pack_start(v, True, True, 0); row.add(h); self.list.add(row)
+        if not rows:
+            row = Gtk.ListBoxRow(); row.act = None; row.set_activatable(False)
+            l = Gtk.Label(label='Nothing found', margin=16); l.get_style_context().add_class('mas-sub'); row.add(l); self.list.add(row)
+        self.list.show_all()
+        first = self.list.get_row_at_index(0)
+        if first: self.list.select_row(first)
+        x, y, _w, size = self.entry_win.last_geom or (0, 0, 380, 32)
+        self.show_all()
+        self.place_above(x, y, _w)
+
+    def run_selected(self):
+        row = self.list.get_selected_row()
+        if row: self.run_row(row)
+
+    def run_row(self, row):
+        act = getattr(row, 'act', None)
+        if not act: return
+        kind, val = act
+        if kind == 'app':
+            try: val.launch([], Gdk.Display.get_default().get_app_launch_context())
+            except Exception as e: notify_fail('Could not open "%s": %s' % (val.get_display_name(), e))
+        elif kind == 'cmd':
+            launch(val)
+        elif kind == 'file':
+            self.open_file(val)
+        self.entry_win.clear_and_hide()
+
+    def open_file(self, path):
+        def work():
+            try:
+                r = subprocess.run(['xdg-open', path], capture_output=True, timeout=10)
+                ok = r.returncode == 0
+            except Exception:
+                ok = False
+            if not ok:
+                notify_fail('No program is set up to open "%s".' % os.path.basename(path))
+        threading.Thread(target=work, daemon=True).start()
+
+
+class Bar(Gtk.Window):
+    def __init__(self):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.set_decorated(False); self.set_skip_taskbar_hint(True); self.set_skip_pager_hint(True); self.set_resizable(False)
+        self.set_type_hint(Gdk.WindowTypeHint.DOCK); self.set_title('MAS search box')
+        css = Gtk.CssProvider()
+        css.load_from_data(b".mas-searchbar-entry { border-radius: 8px; padding: 0 10px; min-height: 0; background-color: alpha(#808080, .18); }")
+        Gtk.StyleContext.add_provider_for_screen(self.get_screen(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.entry = Gtk.Entry(placeholder_text='Type here to search')
+        self.entry.set_icon_from_icon_name(Gtk.EntryIconPosition.PRIMARY, 'mas-search')
+        self.entry.set_has_frame(False)
+        self.entry.get_style_context().add_class('mas-searchbar-entry')
+        self.entry.connect('changed', self.on_changed)
+        self.entry.connect('activate', self.on_enter)
+        self.entry.connect('key-press-event', self.on_key)
+        self.entry.connect('focus-out-event', self.on_focus_out)
+        self.add(self.entry)
+        self.results = Results(self)
+        self.shown = False
+        self.last_geom = None
+        self._t = None
+        self.tick(); GLib.timeout_add_seconds(3, self.tick)
+
+    def on_changed(self, entry):
+        q = entry.get_text().strip().lower()
+        if self._t: GLib.source_remove(self._t)
+        self._t = GLib.timeout_add(120, self._run_search, q)
+
+    def _run_search(self, q):
+        self._t = None
+        self.results.start_search(q)
+        return False
+
+    def on_enter(self, _e):
+        self.results.run_selected()
+
+    def on_key(self, _w, ev):
+        if ev.keyval == Gdk.KEY_Escape:
+            self.clear_and_hide(); return True
+        if ev.keyval == Gdk.KEY_Down and self.results.get_visible():
+            row = self.results.list.get_selected_row() or self.results.list.get_row_at_index(0)
+            if row: row.grab_focus()
+            return True
+        return False
+
+    def on_focus_out(self, *_):
+        # give a click inside the results popup time to register before we hide it
+        GLib.timeout_add(150, self.maybe_hide_results)
+        return False
+
+    def maybe_hide_results(self):
+        if not self.entry.has_focus() and not self.results.is_active():
+            self.results.hide()
+        return False
+
+    def clear_and_hide(self):
+        self.entry.set_text(''); self.results.hide()
+
+    def tick(self):
+        g = panel_geometry()
+        if not g or g[2] < g[3]:                  # no taskbar, or a vertical one: no box
+            self.hide(); self.shown = False; return True
+        x, y, w, size = g
+        bw = len(SPACERS) * size - 12; bh = max(26, int(size * 0.62))
+        self.set_size_request(bw, bh); self.resize(bw, bh)
+        bx = x + 2 * size + 6; by = y + (size - bh) // 2
+        self.move(bx, by)
+        self.last_geom = (bx, by, bw, bh)
+        if not self.shown: self.show_all(); self.shown = True
+        return True
+
+
+def main():
+    lock = open(os.path.join(os.environ.get('XDG_RUNTIME_DIR') or '/tmp', 'mas-searchbar.lock'), 'w')
+    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError: return 0
+    if os.environ.get('XDG_CURRENT_DESKTOP', 'XFCE') != 'XFCE' and not os.environ.get('DISPLAY'): return 0
+    ensure_spacers()
+    Bar(); Gtk.main(); return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

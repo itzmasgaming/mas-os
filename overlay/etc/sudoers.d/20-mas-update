@@ -1,2 +1,2 @@
 # Administrator accounts can check for / install MAS updates (and make restore points) without typing a password.
-%wheel ALL=(root) NOPASSWD: /usr/local/bin/mas-update check, /usr/local/bin/mas-update install, /usr/local/bin/mas-restore-root list, /usr/local/bin/mas-restore-root create, /usr/bin/dmidecode -t memory
+%wheel ALL=(root) NOPASSWD: /usr/local/bin/mas-update check, /usr/local/bin/mas-update install, /usr/local/bin/mas-restore-root list, /usr/local/bin/mas-restore-root create, /usr/local/bin/mas-restore-root list-raw, /usr/local/bin/mas-restore-root rollback *, /usr/local/bin/mas-restore-root delete *, /usr/bin/dmidecode -t memory

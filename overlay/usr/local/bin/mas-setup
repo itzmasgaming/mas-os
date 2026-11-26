@@ -265,6 +265,7 @@ class SetupWindow(Gtk.ApplicationWindow):
         self.use_password = True
         self.password = ""
         self.key = ""
+        self.totp_uri = ""
         self.proc = None
         self.log_lines = []
         self.finished = False
@@ -520,6 +521,24 @@ class SetupWindow(Gtk.ApplicationWindow):
         self.qr.set_valign(Gtk.Align.CENTER)
         self.key_box.append(self.qr)
         self.done_box.append(self.key_box)
+        # bug 113: an authenticator app (Google/Microsoft Authenticator, Aegis, 2FAS...) as the day
+        # to day way to reset a forgotten password, with the recovery key above kept only as a backup.
+        self.totp_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=int(18 * s))
+        self.totp_box.add_css_class("keybox")
+        self.totp_box.set_visible(False)
+        tcol = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=int(8 * s))
+        tcol.set_hexpand(True)
+        tcol.append(label("Authenticator app", "mas-label"))
+        tcol.append(label("Scan this with Google Authenticator, Microsoft Authenticator, Aegis or "
+                           "similar. This code will not be shown again - the recovery key above still "
+                           "works if you lose the app.", "mas-hint", wrap=True))
+        self.totp_box.append(tcol)
+        self.totp_qr = Gtk.Picture()
+        self.totp_qr.set_size_request(int(130 * s), int(130 * s))
+        self.totp_qr.set_content_fit(Gtk.ContentFit.CONTAIN)
+        self.totp_qr.set_valign(Gtk.Align.CENTER)
+        self.totp_box.append(self.totp_qr)
+        self.done_box.append(self.totp_box)
         self.done_note = label("", "mas-hint", wrap=True)
         self.done_box.append(self.done_note)
         page.append(self.done_box)
@@ -633,6 +652,7 @@ class SetupWindow(Gtk.ApplicationWindow):
         disk = self.current_disk()
         self.log_lines = []
         self.key = ""
+        self.totp_uri = ""
         self.finished = False
         self.error_text = ""
         self.installing = True
@@ -673,6 +693,8 @@ class SetupWindow(Gtk.ApplicationWindow):
                 pass
         elif line.startswith("KEY "):
             self.key = line[4:].strip()
+        elif line.startswith("TOTPURI "):   # bug 113: authenticator-app QR, alongside the recovery key
+            self.totp_uri = line[8:].strip()
         elif line.startswith("ERROR "):
             self.error_text = line[6:]
         elif line == "DONE":
@@ -706,12 +728,15 @@ class SetupWindow(Gtk.ApplicationWindow):
         self.sub.set_text("MAS is installed. Restart to start using it.")
         self.done_box.set_visible(True)
         self.key_box.set_visible(bool(self.key))
+        self.totp_box.set_visible(bool(self.totp_uri))
         if self.key:
             self.key_label.set_text(self.key)
-            self.show_qr(self.key)
+            self.show_qr(self.key, self.qr)
             self.done_note.set_text("")
         else:
             self.done_note.set_text("There is no password, so the sign-in screen has a Sign In button.")
+        if self.totp_uri:
+            self.show_qr(self.totp_uri, self.totp_qr)
         self.btn_next.set_visible(True)
         self.btn_next.set_label("Restart now")
         self.btn_next.set_sensitive(True)
@@ -729,14 +754,14 @@ class SetupWindow(Gtk.ApplicationWindow):
             return False
         return True
 
-    def show_qr(self, key):
+    def show_qr(self, text, widget):
         if not shutil.which("qrencode"):
             return
         fd, png = tempfile.mkstemp(suffix=".png")
         os.close(fd)
         try:
-            subprocess.run(["qrencode", "-s", "6", "-m", "2", "-o", png], input=key.encode(), check=True)
-            self.qr.set_filename(png)
+            subprocess.run(["qrencode", "-s", "6", "-m", "2", "-o", png], input=text.encode(), check=True)
+            widget.set_filename(png)
         except (OSError, subprocess.SubprocessError):
             pass
         finally:

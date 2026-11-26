@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """mas-files - MAS Files: a Windows-Explorer-like file manager (tree sidebar, ribbon tabs, details list, search)."""
-import os, shutil, subprocess, sys, time
+import os, shutil, subprocess, sys, threading, time
 from urllib.parse import unquote, urlparse
 import gi
 gi.require_version('Gtk', '3.0'); gi.require_version('Gdk', '3.0')
@@ -18,12 +18,36 @@ CSS = b"""
 """
 
 
+_XDG = None
+
+
 def xdg(name, fallback):
-    try:
-        p = subprocess.run(['xdg-user-dir', name], capture_output=True, text=True, timeout=3).stdout.strip()
-        if p and os.path.isdir(p): return p
-    except Exception: pass
+    """Standard folder (Documents, Downloads...). Reads ~/.config/user-dirs.dirs ONCE - it used to start a program every time."""
+    global _XDG
+    if _XDG is None:
+        _XDG = {}
+        try:
+            with open(os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.join(HOME, '.config'), 'user-dirs.dirs')) as f:
+                for l in f:
+                    l = l.strip()
+                    if l.startswith('XDG_') and '_DIR=' in l:
+                        k, v = l.split('=', 1)
+                        _XDG[k[4:-4]] = v.strip().strip('"').replace('$HOME', HOME)
+        except Exception: pass
+    p = _XDG.get(name)
+    if p and os.path.isdir(p): return p
     p = os.path.join(HOME, fallback); return p if os.path.isdir(p) else None
+
+
+def ensure_user_dirs():
+    """New accounts have no Documents/Downloads/... - make them once (a marker keeps a deleted folder deleted)."""
+    mark = os.path.join(HOME, '.config', 'mas', 'user-dirs-made')
+    if os.path.exists(mark): return
+    try:
+        for d in ('Desktop', 'Documents', 'Downloads', 'Music', 'Pictures', 'Videos'):
+            os.makedirs(os.path.join(HOME, d), exist_ok=True)
+        os.makedirs(os.path.dirname(mark), exist_ok=True); open(mark, 'w').close()
+    except Exception: pass
 
 
 def human(n):
@@ -42,6 +66,7 @@ def uniq(path):
 class Files(Gtk.Window):
     def __init__(self, start):
         super().__init__(title='Files')
+        ensure_user_dirs(); self.searching = False; self._sgen = 0; self._st = None
         self.set_default_size(1040, 660); self.set_icon_name('system-file-manager')
         prov = Gtk.CssProvider(); prov.load_from_data(CSS)
         Gtk.StyleContext.add_provider_for_screen(self.get_screen(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
@@ -72,7 +97,7 @@ class Files(Gtk.Window):
             for w in (extra or []): bar.pack_start(w, False, False, 8)
             nb.append_page(bar, Gtk.Label(label=title))
         tab('File', [self.rb('New window', 'mas-r-window', lambda: subprocess.Popen([sys.argv[0], self.cwd])),
-                     self.rb('Open terminal', 'mas-r-terminal', lambda: subprocess.Popen(['xfce4-terminal', '--working-directory', self.cwd])),
+                     self.rb('Open terminal', 'mas-r-terminal', lambda: subprocess.Popen(['xfce4-terminal', '--working-directory', self.cur_dir()])),
                      self.rb('Close', 'mas-r-close', self.destroy)])
         tab('Home', [self.rb('Copy', 'mas-r-copy', lambda: self.copy(False)), self.rb('Cut', 'mas-r-cut', lambda: self.copy(True)),
                      self.rb('Paste', 'mas-r-paste', self.paste), self.rb('Delete', 'mas-r-delete', self.delete),
@@ -92,7 +117,7 @@ class Files(Gtk.Window):
         self.b_fwd = Gtk.Button.new_from_icon_name('go-next-symbolic', Gtk.IconSize.BUTTON); self.b_fwd.connect('clicked', lambda _b: self.go_fwd())
         up = Gtk.Button.new_from_icon_name('go-up-symbolic', Gtk.IconSize.BUTTON); up.connect('clicked', lambda _b: self.goto(PC if self.cwd in ('/', PC) or self.cwd == os.path.dirname(HOME) else os.path.dirname(self.cwd)))
         self.path = Gtk.Entry(); self.path.connect('activate', lambda e: self.goto(PC if e.get_text().strip().lower() in ('this pc', 'pc') else os.path.expanduser(e.get_text())))
-        self.search = Gtk.SearchEntry(placeholder_text='Search this folder', width_request=240); self.search.connect('search-changed', self.on_filter)
+        self.search = Gtk.SearchEntry(placeholder_text='Search this folder and subfolders', width_request=240); self.search.connect('search-changed', self.on_filter)
         for w in (self.b_back, self.b_fwd, up): bar.pack_start(w, False, False, 0)
         bar.pack_start(self.path, True, True, 0); bar.pack_start(self.search, False, False, 0)
         return bar
@@ -130,7 +155,7 @@ class Files(Gtk.Window):
                 if v.get_mount() is None and v.can_mount(): s.append(pc, [v.get_name() + ' (click to open)', 'mas-f-drive', 'mount', v.get_identifier('unix-device') or v.get_name()])
         except Exception: pass
         s.append(pc, ['Trash', 'mas-f-trash', 'path', os.path.expanduser('~/.local/share/Trash/files')])
-        s.append(None, ['Network', 'mas-f-network', 'cmd', 'nm-connection-editor'])
+        s.append(None, ['Network', 'mas-f-network', 'cmd', 'thunar network:///' if shutil.which('thunar') else 'nm-connection-editor'])
         lx = s.append(None, ['Linux', 'mas-f-linux', 'head', ''])
         s.append(lx, ['Ubuntu', 'mas-f-linux', 'cmd', 'mas-ubuntu'])
         try: self.tv.expand_all()
@@ -215,6 +240,11 @@ class Files(Gtk.Window):
         self.srt.set_sort_func(0, self.sort_name); self.srt.set_sort_column_id(0, Gtk.SortType.ASCENDING)
         self.view.connect('row-activated', lambda v, p, c: self.open_row(p)); self.view.connect('button-press-event', self.on_press)
         self.view.get_selection().connect('changed', lambda _s: self.update_status())
+        # drag and drop (files can be dragged to folders here, to other Files windows and to the desktop)
+        uri_t = [Gtk.TargetEntry.new('text/uri-list', 0, 0)]
+        self.view.enable_model_drag_source(Gdk.ModifierType.BUTTON1_MASK, uri_t, Gdk.DragAction.COPY | Gdk.DragAction.MOVE)
+        self.view.enable_model_drag_dest(uri_t, Gdk.DragAction.COPY | Gdk.DragAction.MOVE)
+        self.view.connect('drag-data-get', self.on_drag_get); self.view.connect('drag-data-received', self.on_drag_recv)
         sc = Gtk.ScrolledWindow(); sc.add(self.view); return sc
 
     def sort_name(self, m, a, b, _d):
@@ -226,7 +256,39 @@ class Files(Gtk.Window):
         return not self.filter or self.filter in m[it][0].lower()
 
     def on_filter(self, e):
-        self.filter = e.get_text().strip().lower(); self.fl.refilter(); self.update_status()
+        self.filter = e.get_text().strip().lower()
+        if self._st: GLib.source_remove(self._st); self._st = None
+        self._sgen += 1
+        if self.cwd == PC: return
+        if len(self.filter) < 2:
+            if self.searching: self.reload()          # leave search mode: back to the plain folder listing
+            else: self.fl.refilter(); self.update_status()
+            return
+        self.fl.refilter(); self.update_status()      # this folder at once, subfolders a moment later
+        self._st = GLib.timeout_add(350, self.start_search, self._sgen)
+
+    def start_search(self, gen):
+        self._st = None
+        q, base, hidden = self.filter, self.cwd, self.hidden
+        def work():
+            found = []; n = 0
+            for dp, dirs, fs in os.walk(base):
+                if gen != self._sgen: return
+                dirs[:] = [d for d in dirs if hidden or not d.startswith('.')]
+                if dp[len(base):].count('/') >= 6: dirs[:] = []
+                for nm in dirs + fs:
+                    n += 1
+                    if dp != base and q in nm.lower() and (hidden or not nm.startswith('.')): found.append(os.path.join(dp, nm))
+                if n > 40000 or len(found) >= 400: break
+            GLib.idle_add(self.show_search, gen, found)
+        threading.Thread(target=work, daemon=True).start()
+        return False
+
+    def show_search(self, gen, found):
+        if gen != self._sgen or self.cwd == PC: return False
+        self.searching = True
+        for p in found: self.add_row(p, os.path.relpath(p, self.cwd))
+        self.update_status(); return False
 
     def goto(self, path, push=True):
         if path != PC: path = os.path.abspath(path)
@@ -253,23 +315,28 @@ class Files(Gtk.Window):
         if self.cwd == PC:
             self.stack.set_visible_child_name('pc'); self.fill_pc(); self.status.set_text(''); return
         self.stack.set_visible_child_name('list')
+        self.searching = False
         self.ls.clear()
         try: names = os.listdir(self.cwd)
         except Exception as e:
             self.status.set_text('Cannot read this folder: %s' % e); return
         for n in names:
             if n.startswith('.') and not self.hidden: continue
-            p = os.path.join(self.cwd, n)
-            try:
-                f = Gio.File.new_for_path(p)
-                info = f.query_info('standard::content-type,standard::icon,standard::size,standard::type,time::modified', Gio.FileQueryInfoFlags.NONE, None)
-                isdir = info.get_file_type() == Gio.FileType.DIRECTORY
-                mt = info.get_attribute_uint64('time::modified'); size = info.get_size()
-                ty = 'File folder' if isdir else Gio.content_type_get_description(info.get_content_type() or '') or 'File'
-                if not isdir and n.lower().endswith('.exe'): ty = 'Windows application'
-                self.ls.append([n, time.strftime('%d/%m/%Y %I:%M %p', time.localtime(mt)) if mt else '', ty, '' if isdir else human(size), float(size), float(mt), isdir, p, self.icon_for(p, n, isdir, info.get_content_type() or '')])
-            except Exception: continue
+            self.add_row(os.path.join(self.cwd, n), n)
         self.update_status()
+        if len(self.filter) >= 2: self._st = GLib.timeout_add(350, self.start_search, self._sgen)
+
+    def add_row(self, p, label):
+        n = os.path.basename(p)
+        try:
+            f = Gio.File.new_for_path(p)
+            info = f.query_info('standard::content-type,standard::icon,standard::size,standard::type,time::modified', Gio.FileQueryInfoFlags.NONE, None)
+            isdir = info.get_file_type() == Gio.FileType.DIRECTORY
+            mt = info.get_attribute_uint64('time::modified'); size = info.get_size()
+            ty = 'File folder' if isdir else Gio.content_type_get_description(info.get_content_type() or '') or 'File'
+            if not isdir and n.lower().endswith('.exe'): ty = 'Windows application'
+            self.ls.append([label, time.strftime('%d/%m/%Y %I:%M %p', time.localtime(mt)) if mt else '', ty, '' if isdir else human(size), float(size), float(mt), isdir, p, self.icon_for(p, n, isdir, info.get_content_type() or '')])
+        except Exception: pass
 
 
     SPECIAL = {'Desktop': 'desktop', 'Documents': 'documents', 'Downloads': 'downloads', 'Music': 'music', 'Pictures': 'pictures', 'Videos': 'videos'}
@@ -299,7 +366,38 @@ class Files(Gtk.Window):
         self.status.set_text('%d item%s%s' % (n, '' if n == 1 else 's', ('   |   %d selected' % sel) if sel else ''))
 
     # ------------------------------------------------ actions
+    def cur_dir(self):
+        """A real folder for programs: 'This PC' is only a page, so use the home folder there."""
+        return HOME if self.cwd == PC else self.cwd
+
+    def need_folder(self):
+        """True (and a message) when we are somewhere files cannot be created or pasted: 'This PC' or the Trash."""
+        if self.cwd == PC:
+            self.status.set_text('Open a folder first - "This PC" is not a folder.'); return True
+        if self.in_trash():
+            self.error_dialog('You cannot create files or paste here. To get an item back, select it and choose Restore.')
+            return True
+        return False
+
+    def error_dialog(self, text):
+        """A real dialog for failures that a one-line status message is easy to miss (permission errors, blocked actions)."""
+        d = Gtk.MessageDialog(parent=self, message_type=Gtk.MessageType.ERROR, buttons=Gtk.ButtonsType.OK, text=text)
+        d.run(); d.destroy()
+
+    def select_paths(self, paths):
+        """Select the given paths in the list after a reload (e.g. items that were just pasted)."""
+        if not paths: return
+        want = set(paths)
+        sel = self.view.get_selection(); sel.unselect_all()
+        first = None
+        for r in self.srt:
+            if r[7] in want:
+                sel.select_path(r.path)
+                if first is None: first = r.path
+        if first: self.view.scroll_to_cell(first, None, False, 0, 0)
+
     def sel_paths(self):
+        if self.cwd == PC: return []
         m, rows = self.view.get_selection().get_selected_rows(); return [m[r][7] for r in rows]
 
     def open_row(self, path):
@@ -320,27 +418,109 @@ class Files(Gtk.Window):
             if ai: ai.launch([Gio.File.new_for_path(p) for p in ps], None)
         d.destroy()
 
+    def set_clip(self, ps, cut):
+        """Put the files on the system clipboard (same format as Thunar/Nautilus) so other windows and the desktop can paste them."""
+        uris = [Gio.File.new_for_path(p).get_uri() for p in ps]
+        gn = ('cut' if cut else 'copy') + '\n' + '\n'.join(uris)
+        gnome = Gdk.Atom.intern('x-special/gnome-copied-files', False)
+        targets = [Gtk.TargetEntry.new('x-special/gnome-copied-files', 0, 1), Gtk.TargetEntry.new('text/uri-list', 0, 2), Gtk.TargetEntry.new('UTF8_STRING', 0, 3)]
+        def get(_cb, sel, info, _d):
+            if info == 1: sel.set(gnome, 8, gn.encode())
+            elif info == 2: sel.set_uris(uris)
+            else: sel.set_text('\n'.join(ps), -1)
+        try: Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_with_data(targets, get, lambda *_a: None, None)
+        except Exception: pass
+
+    def clip_items(self):
+        """Files to paste: from the system clipboard (any program), else our own copy list."""
+        try:
+            sel = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).wait_for_contents(Gdk.Atom.intern('x-special/gnome-copied-files', False))
+            data = sel.get_data() if sel else None
+            if data:
+                lines = data.decode('utf-8', 'replace').splitlines()
+                ps = [Gio.File.new_for_uri(u.strip()).get_path() for u in lines[1:] if u.strip()]
+                ps = [p for p in ps if p]
+                if ps: return ps, bool(lines) and lines[0].strip() == 'cut'
+        except Exception: pass
+        return self.clip
+
     def copy(self, cut):
         ps = self.sel_paths(); self.clip = (ps, cut)
+        if ps: self.set_clip(ps, cut)
         if ps: self.status.set_text('%d item%s %s.' % (len(ps), '' if len(ps) == 1 else 's', 'cut' if cut else 'copied'))
 
     def copy_path(self):
+        if self.need_folder() and not self.sel_paths(): return
         ps = self.sel_paths() or [self.cwd]; Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text('\n'.join(ps), -1); self.status.set_text('Path copied.')
 
     def paste(self):
-        ps, cut = self.clip
+        if self.need_folder(): return
+        ps, cut = self.clip_items()
+        self.transfer(ps, self.cwd, cut)
+        if cut:
+            self.clip = ([], False)
+            try: Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).clear()
+            except Exception: pass
+
+    def transfer(self, ps, dest, cut):
+        """Copy or move files into folder DEST (used by Paste and by drag and drop). Runs the actual
+        copying on a background thread so a big paste does not freeze the window."""
+        dest = os.path.abspath(dest)
+        todo = []; blocked_self = False
         for p in ps:
             if not os.path.exists(p): continue
-            dst = os.path.join(self.cwd, os.path.basename(p))
-            try:
-                if os.path.abspath(os.path.dirname(p)) == self.cwd and cut: continue
-                dst = uniq(dst)
-                if cut: shutil.move(p, dst)
-                elif os.path.isdir(p): shutil.copytree(p, dst, symlinks=True)
-                else: shutil.copy2(p, dst)
-            except Exception as e: self.status.set_text('Could not paste: %s' % e)
-        if cut: self.clip = ([], False)
+            ap = os.path.abspath(p)
+            if dest == ap or dest.startswith(ap + '/'):
+                blocked_self = True; continue
+            if os.path.abspath(os.path.dirname(p)) == dest and cut: continue
+            todo.append(p)
+        if not todo:
+            if blocked_self: self.status.set_text('Cannot put a folder inside itself.')
+            return
+        self.status.set_text('%s 1/%d...' % ('Moving' if cut else 'Copying', len(todo)))
+
+        def work():
+            done, errors = [], []
+            for i, p in enumerate(todo, 1):
+                GLib.idle_add(self.status.set_text, '%s %d/%d: %s' % ('Moving' if cut else 'Copying', i, len(todo), os.path.basename(p)))
+                try:
+                    dst = uniq(os.path.join(dest, os.path.basename(p)))
+                    if cut: shutil.move(p, dst)
+                    elif os.path.isdir(p): shutil.copytree(p, dst, symlinks=True)
+                    else: shutil.copy2(p, dst)
+                    done.append(dst)
+                except Exception as e:
+                    errors.append('%s: %s' % (os.path.basename(p), e))
+            GLib.idle_add(self.transfer_done, done, errors, blocked_self)
+        threading.Thread(target=work, daemon=True).start()
+
+    def transfer_done(self, done, errors, blocked_self):
         self.reload()
+        self.select_paths(done)
+        if errors:
+            summary = 'Could not paste %d item%s.' % (len(errors), '' if len(errors) == 1 else 's')
+            self.status.set_text(summary)
+            self.error_dialog(summary + '\n\n' + '\n'.join(errors[:25]) + ('\n...' if len(errors) > 25 else ''))
+        elif blocked_self:
+            self.status.set_text('Cannot put a folder inside itself. %d other item%s pasted.' % (len(done), '' if len(done) == 1 else 's'))
+        elif done:
+            self.status.set_text('%d item%s pasted.' % (len(done), '' if len(done) == 1 else 's'))
+        return False
+
+    def on_drag_get(self, _v, _ctx, sel, _info, _t):
+        sel.set_uris([Gio.File.new_for_path(p).get_uri() for p in self.sel_paths()])
+
+    def on_drag_recv(self, view, ctx, x, y, sel, _info, t):
+        dest = self.cwd; ok = False
+        try:
+            hit = view.get_dest_row_at_pos(x, y)
+            if hit and self.srt[hit[0]][6] and hit[1] in (Gtk.TreeViewDropPosition.INTO_OR_BEFORE, Gtk.TreeViewDropPosition.INTO_OR_AFTER): dest = self.srt[hit[0]][7]
+            ps = [Gio.File.new_for_uri(u).get_path() for u in (sel.get_uris() or [])]
+            ps = [p for p in ps if p]
+            if ps and self.cwd != PC:
+                self.transfer(ps, dest, bool(ctx.get_selected_action() & Gdk.DragAction.MOVE)); ok = True
+        except Exception as e: self.status.set_text('Could not drop: %s' % e)
+        ctx.finish(ok, False, t)
 
     def in_trash(self):
         return self.cwd == TRASH or self.cwd.startswith(TRASH + '/')
@@ -400,9 +580,10 @@ class Files(Gtk.Window):
         self.reload()
 
     def new_folder(self):
+        if self.need_folder(): return
         p = uniq(os.path.join(self.cwd, 'New folder'))
         try: os.mkdir(p)
-        except Exception as e: self.status.set_text('Could not create the folder: %s' % e); return
+        except Exception as e: self.error_dialog('Could not create a new folder here: %s' % e); return
         self.reload()
         for r in self.srt:
             if r[7] == p:
@@ -414,13 +595,14 @@ class Files(Gtk.Window):
 
     def on_edited(self, _r, path, text):
         self.name_r.set_property('editable', False)
-        old = self.srt[path][7]; new = os.path.join(os.path.dirname(old), text.strip())
+        old = self.srt[path][7]; text = os.path.basename(text.strip()); new = os.path.join(os.path.dirname(old), text.strip())
         if text.strip() and new != old and '/' not in text:
             try: os.rename(old, new)
             except Exception as e: self.status.set_text('Could not rename: %s' % e)
         self.reload()
 
     def zip_sel(self):
+        if self.need_folder(): return
         ps = self.sel_paths()
         if not ps: return
         out = uniq(os.path.join(self.cwd, (os.path.basename(ps[0]) if len(ps) == 1 else 'Archive') + '.zip'))
@@ -455,7 +637,7 @@ class Files(Gtk.Window):
             if hit:
                 m.append(Gtk.SeparatorMenuItem()); add('Delete', self.delete); add('Rename', self.rename); add('Compress to ZIP', self.zip_sel); add('Copy path', self.copy_path)
             else:
-                m.append(Gtk.SeparatorMenuItem()); add('New folder', self.new_folder); add('Open terminal here', lambda: subprocess.Popen(['xfce4-terminal', '--working-directory', self.cwd])); add('Refresh', self.reload)
+                m.append(Gtk.SeparatorMenuItem()); add('New folder', self.new_folder); add('Open terminal here', lambda: subprocess.Popen(['xfce4-terminal', '--working-directory', self.cur_dir()])); add('Refresh', self.reload)
             m.show_all(); m.popup_at_pointer(ev); return True
         return False
 

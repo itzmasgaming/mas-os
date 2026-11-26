@@ -45,6 +45,11 @@ def desktop_dir():
 
 
 def launch(cmd):
+    import shutil
+    if shutil.which(cmd[0]) is None and not os.path.exists(cmd[0]):
+        try: subprocess.Popen(['notify-send', '-i', 'dialog-warning', 'MAS', '"%s" is not installed on this PC.' % os.path.basename(cmd[0])], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception: pass
+        return
     try:
         subprocess.Popen((['/usr/local/bin/mas-launch'] if os.path.exists('/usr/local/bin/mas-launch') else []) + list(cmd), start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception:
@@ -320,10 +325,18 @@ class Daemon:
         return False
 
     def find_popup(self):
+        """The stock context-menu popup that just appeared (and only that: a menu-type window, not a panel, dock or other window)."""
         try:
+            a_type = self.xd.intern_atom('_NET_WM_WINDOW_TYPE')
+            ok = {self.xd.intern_atom(n) for n in ('_NET_WM_WINDOW_TYPE_POPUP_MENU', '_NET_WM_WINDOW_TYPE_DROPDOWN_MENU', '_NET_WM_WINDOW_TYPE_MENU')}
             for w in self.root.query_tree().children:
                 at = w.get_attributes()
-                if at.override_redirect and at.map_state == X.IsViewable: return w
+                if not (at.override_redirect and at.map_state == X.IsViewable): continue
+                p = w.get_full_property(a_type, Xatom.ATOM)
+                if not p or not (set(p.value) & ok): continue
+                g = w.get_geometry()
+                if g.width > 700 or g.height > 900: continue
+                return w
         except Exception:
             pass
         return None
@@ -436,6 +449,7 @@ class Daemon:
                 self.show_ours(); return False
             return True
         self.set_hidden(w, True)
+        GLib.timeout_add(1500, lambda: (self.set_hidden(w, False), False)[1])   # safety net: never leave anything hidden
         if self.kind == 'desktop':
             marks = ('Create Launcher...', 'Desktop Settings...', 'Arrange Desktop Icons')
             names = self.menu_items('xfdesktop')

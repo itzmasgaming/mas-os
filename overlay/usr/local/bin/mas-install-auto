@@ -6,7 +6,7 @@
 # so other accounts cannot see it with "ps"). Without it the account has no password.
 #
 # It prints lines the setup screen understands:
-#   PROGRESS <0-100> <text>     KEY <recovery key>     ERROR <text>     DONE
+#   PROGRESS <0-100> <text>     KEY <recovery key>     TOTPURI <otpauth:// link>     ERROR <text>     DONE
 # Everything else goes to the log: /var/log/mas-install.log
 #
 # What it does: partitions the disk (GPT; EFI or BIOS boot), makes Btrfs (@, @home, @snapshots), copies the
@@ -58,6 +58,17 @@ die() {
 }
 # run a command, log its output, stop with a message when it fails
 must() { local msg="$1"; shift; note "+ $*"; "$@" >>"$LOG" 2>&1 || die "$msg"; }
+
+# Safety net: every destructive step below (rsync --delete-ish copy, rm -rf/-f cleanup) assumes $MNT
+# is the freshly-mounted target disk. If $MNT were ever empty, unset or "/", those commands would hit
+# the live/build system instead of the target. Nothing upstream can set MNT to empty (MAS_MNT:- covers
+# unset/empty), but we check again, right before the dangerous steps, instead of trusting that.
+require_mnt_safe() {
+  [[ -n "$MNT" && "$MNT" != "/" ]] || die "Internal error: target mount path is not set ($MNT)."
+  if [[ "$TEST" != 1 ]]; then
+    mountpoint -q "$MNT" 2>/dev/null || die "Internal error: $MNT is not a mounted disk; refusing to touch it."
+  fi
+}
 
 CH() {  # run a command inside the new system
   if [[ "$TEST" == 1 ]]; then note "[chroot] $*"; return 0; fi
@@ -126,6 +137,7 @@ if [[ "$BOOT_MODE" == uefi ]]; then must "Could not mount the boot partition." m
 
 # ------------------------------------------------------------------------------------------ copy
 say 15 "Copying MAS..."
+require_mnt_safe
 last=-1
 rsync -aAXH --numeric-ids --info=progress2 --no-inc-recursive \
       --exclude='/proc/*' --exclude='/sys/*' --exclude='/dev/*' --exclude='/run/*' --exclude='/tmp/*' \
@@ -156,6 +168,7 @@ ROOT_UUID="$(blkid -s UUID -o value "$ROOT" 2>/dev/null || echo TEST-ROOT)"
 } > "$MNT/etc/fstab"
 
 # Things that only make sense on the live ISO
+require_mnt_safe
 rm -f "$MNT/etc/sddm.conf.d/autologin.conf" "$MNT/etc/sudoers.d/mas-live" "$MNT/var/lib/mas/default-open"
 rm -f "$MNT/etc/systemd/system/pacman-init.service" "$MNT/etc/systemd/system/etc-pacman.d-gnupg.mount" \
       "$MNT/etc/systemd/system/choose-mirror.service" "$MNT/etc/systemd/system/mas-live-boot.service"
@@ -208,12 +221,23 @@ chmod 700 "$MNT/home/$NAME" 2>/dev/null || true   # private: other accounts cann
 mkdir -p "$MNT/var/lib/mas"
 KEY=""
 if [[ $WANT_PW -eq 1 ]]; then
-  # the password is also the root password (MAS design). It goes in through standard input only.
-  printf '%s:%s\nroot:%s\n' "$NAME" "$PASS" "$PASS" | CH chpasswd >>"$LOG" 2>&1 || die "Could not set the password."
+  # bug 85: this used to also set root's password to the SAME value as the account's own password
+  # ("MAS design") - whoever learned or guessed the account's password got root too. root is left
+  # alone here (locked, as a fresh install already has it); sudo through the wheel group above is
+  # how this account administers the machine.
+  printf '%s:%s\n' "$NAME" "$PASS" | CH chpasswd >>"$LOG" 2>&1 || die "Could not set the password."
   : > "$MNT/var/lib/mas/passwordless"
   KEY="$(MAS_RECOVERY_STORE="$MNT/var/lib/mas/recovery" "${MAS_RECOVERY_TOOL:-/usr/local/bin/mas-recovery}" new --user "$NAME" 2>>"$LOG")" || KEY=""
   [[ -n "$KEY" ]] || die "Could not make the recovery key."
   chmod 600 "$MNT/var/lib/mas/recovery"
+  # feature 113: an authenticator app is the day-to-day way to reset a forgotten password now,
+  # with the recovery key above kept only as a backup.
+  if TOTP_OUT="$(MAS_RECOVERY_STORE="$MNT/var/lib/mas/recovery" "${MAS_RECOVERY_TOOL:-/usr/local/bin/mas-recovery}" setup-totp --user "$NAME" --uri-only 2>>"$LOG")"; then
+    TOTP_URI="$(printf '%s\n' "$TOTP_OUT" | head -1)"
+    chmod 600 "$MNT/var/lib/mas/recovery"
+  else
+    TOTP_URI=""
+  fi
 else
   CH passwd -d "$NAME" >>"$LOG" 2>&1 || die "Could not set up the account."
   CH passwd -d root >>"$LOG" 2>&1 || die "Could not set up the account."
@@ -232,7 +256,7 @@ say 84 "Turning on services..."
 rm -f "$MNT/etc/machine-id"
 CH systemd-machine-id-setup >>"$LOG" 2>&1 || true   # a real machine id, so the system does not ask first-boot questions
 for u in sddm NetworkManager nftables systemd-timesyncd fstrim.timer mas-keyring mas-theme-check mas-theme-guard mas-keyblink \
-         mas-boot-prompt mas-update.timer snapper-timeline.timer snapper-cleanup.timer grub-btrfs.path vboxservice qemu-guest-agent vmtoolsd; do
+         mas-boot-prompt mas-update.timer snapper-timeline.timer snapper-cleanup.timer grub-btrfs.path vboxservice qemu-guest-agent vmtoolsd cups.socket bluetooth; do
   systemctl --root="$MNT" enable "$u" >>"$LOG" 2>&1 || note "(could not enable $u)"
 done
 ln -sf /usr/lib/systemd/system/graphical.target "$MNT/etc/systemd/system/default.target"
@@ -293,6 +317,7 @@ say 97 "Finishing..."
 cleanup
 note "install finished"
 if [[ -n "$KEY" ]]; then echo "KEY $KEY" 2>/dev/null || true; fi
+if [[ -n "${TOTP_URI:-}" ]]; then echo "TOTPURI $TOTP_URI" 2>/dev/null || true; fi
 say 100 "Done"
 echo DONE 2>/dev/null || true
 exit 0

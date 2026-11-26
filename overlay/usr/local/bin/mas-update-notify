@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """mas-update-notify - runs in the background after login and shows a small card when a MAS update is ready or installed."""
-import json, os, subprocess, sys, threading, time
+import json, os, re, subprocess, threading, time
 import gi
 gi.require_version('Gtk', '3.0'); gi.require_version('Gdk', '3.0')
 from gi.repository import Gtk, Gdk, GLib
@@ -16,12 +16,32 @@ INTERVAL = int(os.environ.get('MAS_NOTIFY_INTERVAL', '60'))
 UPDATE = '/usr/local/bin/mas-update'
 
 
+RELEASE = os.environ.get('MAS_RELEASE', '/etc/mas-release')
+
+
+def installed_version():
+    try:
+        for l in open(RELEASE):
+            m = re.match(r'\s*VERSION\s*=\s*"?([^"\s]+)', l)
+            if m: return m.group(1)
+    except Exception:
+        pass
+    return '0.0.0'
+
+
+def vkey(v):
+    return tuple(int(x) if x.isdigit() else 0 for x in re.split(r'[.\-+]', str(v)))
+
+
 def status():
     try:
         st = json.load(open(STATUS))
     except Exception:
         return {}
     st['reboot_needed'] = os.path.exists(FLAG)
+    # only "available" when the new version really is newer than the installed one (a manual install must not keep the popup alive)
+    if st.get('state') == 'available' and vkey(st.get('latest', '0')) <= vkey(installed_version()):
+        st['state'] = 'uptodate'
     return st
 
 
@@ -164,7 +184,8 @@ class UpdateDialog(Gtk.Window):
 
     def fail(self):
         self.working = False
-        self.status_text('The update could not be installed. Nothing was changed. It will be tried again later.')
+        reason = status().get('error') or 'unknown error'
+        self.status_text(f'The update could not be installed: {reason}\nNothing was changed. It will be tried again later.')
         snooze()
         b = Gtk.Button(label='Close'); b.connect('clicked', lambda _b: (self.destroy(), self.on_done())); self.box.pack_start(b, False, False, 0); b.show()
         return False

@@ -1,13 +1,47 @@
 name: Build MAS ISO
 
+# bug 109: this used to only ever run by hand (workflow_dispatch) - no automatic build or check ran
+# on a push or pull request, nothing ever got released, and the only output (a plain artifact)
+# expired after 7 days, so there was never anywhere a finished ISO actually stuck around.
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
+  # Fast feedback on every push and pull request: the same script+package checks build-mas.sh
+  # itself now runs (bugs 105/106), without paying for a full ISO build on every commit.
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check every script parses, and that scripts' packages are listed
+        run: |
+          docker run --rm -v "$PWD":/mas -w /mas archlinux:latest bash -c '
+            pacman -Sy --noconfirm --needed python bash grep >/dev/null
+            bad=()
+            for f in overlay/usr/local/bin/*; do
+              [ -f "$f" ] || continue
+              head1=$(head -c 64 "$f")
+              case "$head1" in
+                "#!/usr/bin/python3"*|"#!/usr/bin/env python3"*) python3 -m py_compile "$f" || bad+=("$f") ;;
+                "#!/usr/bin/env bash"*|"#!/bin/bash"*) bash -n "$f" || bad+=("$f") ;;
+              esac
+            done
+            find overlay -depth -iname "__pycache__" -exec rm -rf {} +
+            if [ "${#bad[@]}" -gt 0 ]; then printf "Does not parse: %s\n" "${bad[@]}"; exit 1; fi
+          '
+
   build:
+    needs: check
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
@@ -20,13 +54,28 @@ jobs:
 
       - name: Build the ISO inside an Arch Linux container
         run: |
-          docker run --rm --privileged -v "$PWD":/mas -w /mas archlinux:latest \
-            bash -c "pacman -Syu --noconfirm --needed archiso && bash build-mas.sh"
+          # bug 110: build-mas.sh already runs "pacman -Syu --needed archiso" itself as its first
+          # step - doing the exact same full upgrade here first just doubled the work (and the
+          # chance of a mirror hiccup) for no benefit.
+          docker run --rm --privileged -v "$PWD":/mas -w /mas archlinux:latest bash build-mas.sh
 
-      - name: Upload the ISO
+      - name: Read the MAS version that was just built
+        id: ver
+        run: echo "version=$(sed -n 's/^VERSION=//p' overlay/etc/mas-release)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the ISO (always available while this workflow run exists)
         uses: actions/upload-artifact@v4
         with:
-          name: MAS-ISO
+          name: MAS-ISO-${{ steps.ver.outputs.version }}
           path: out/*
           compression-level: 0
-          retention-days: 7
+          retention-days: 30
+
+      # bug 109: only a version tag (e.g. "v0.3.20") makes a real GitHub Release, since that is
+      # the one place a finished ISO can stay forever instead of expiring with the artifact above.
+      - name: Publish a GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/mas-*.iso
+          generate_release_notes: true

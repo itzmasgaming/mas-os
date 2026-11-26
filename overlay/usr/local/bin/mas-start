@@ -4,7 +4,7 @@
   mas-start toggle     open it, or close it when it is already open
   mas-start search     open it with the search box ready (the taskbar Search button)
 """
-import os, signal, shutil, subprocess, sys
+import importlib.util, json, os, signal, shutil, subprocess, sys, threading
 
 import gi
 gi.require_version('Gtk', '3.0'); gi.require_version('Gdk', '3.0')
@@ -12,24 +12,71 @@ from gi.repository import Gtk, Gdk, GLib, Gio
 import cairo
 
 W = 540
+MAX_APPS_SHOWN = 7
+MAX_FILES_SHOWN = 6
+MAX_APPS_EXPANDED = 30
+MAX_FILES_EXPANDED = 30
 RUN_CARDS = [  # title, subtitle, icon, command (None = not available yet)
     ('Windows', '.exe .msi .zip', 'mas-windows', ['/usr/local/bin/mas-wine-open']),
     ('Android', '.apk games · soon', 'mas-android', None),
     ('Ubuntu LTS', 'apt and bash', 'mas-ubuntu', ['/usr/local/bin/mas-ubuntu']),
     ('Sandbox', 'Resets on close', 'mas-sandbox', ['/usr/local/bin/mas-sandbox']),
 ]
-PINNED = [('Brave', 'mas-brave', ['/usr/local/bin/mas-brave']), ('Files', 'mas-files', ['/usr/local/bin/mas-files']),
-          ('Terminal', 'mas-terminal', ['xfce4-terminal']), ('Restore', 'mas-restore', ['/usr/local/bin/mas-restore']),
-          ('Settings', 'mas-settings', ['/usr/local/bin/mas-settings'])]
-SETTINGS = [('Personalize', 'dark light mode wallpaper background theme colors', 'mas-personalize', ['/usr/local/bin/mas-settings', 'personalize']),
-            ('Dark mode', 'dark night theme', 'mas-mode-dark', ['/usr/local/bin/mas-appearance', 'mode', 'dark']),
-            ('Light mode', 'light day theme', 'mas-mode-light', ['/usr/local/bin/mas-appearance', 'mode', 'light']),
-            ('System update', 'update upgrade version', 'mas-update', ['/usr/local/bin/mas-settings', 'update']),
-            ('Accounts', 'user password account', 'mas-user', ['/usr/local/bin/mas-accounts']),
-            ('Network', 'wifi internet ethernet', 'network-wireless', ['nm-connection-editor']),
-            ('Sound', 'volume audio speaker', 'audio-volume-high', ['pavucontrol']),
-            ('Display', 'screen resolution monitor', 'video-display', ['xfce4-display-settings'])]
+DEFAULT_PINNED = [('Brave', 'mas-brave', ['/usr/local/bin/mas-brave']), ('Files', 'mas-files', ['/usr/local/bin/mas-files']),
+                  ('Terminal', 'mas-terminal', ['xfce4-terminal']), ('Restore', 'mas-restore', ['/usr/local/bin/mas-restore']),
+                  ('Settings', 'mas-settings', ['/usr/local/bin/mas-settings'])]
+PIN_FILE = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'mas', 'pinned.json')
 PIDFILE = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or '/tmp', 'mas-start.pid')
+
+
+# ---------- pinned apps (bug 74: used to be a fixed list of 5 with no pin/unpin/reorder) ----------
+def load_pinned():
+    try:
+        data = json.load(open(PIN_FILE))
+        out = [(d['title'], d['icon'], d['cmd']) for d in data if isinstance(d, dict) and d.get('cmd')]
+        if out: return out
+    except Exception:
+        pass
+    return list(DEFAULT_PINNED)
+
+
+def save_pinned(items):
+    try:
+        os.makedirs(os.path.dirname(PIN_FILE), exist_ok=True)
+        data = [{'title': t, 'icon': i, 'cmd': c} for t, i, c in items]
+        tmp = PIN_FILE + '.tmp'
+        json.dump(data, open(tmp, 'w')); os.replace(tmp, PIN_FILE)
+    except Exception:
+        pass
+
+
+# ---------- real Settings search index (bug 70: used to be 8 hard-coded rows, Settings has 70+) ----------
+def load_settings_index():
+    """Read mas-settings' own catalogue of rows so every row it has is searchable here too,
+    instead of keeping a second, separate (and always out-of-date) short list."""
+    path = os.environ.get('MAS_SETTINGS', '/usr/local/bin/mas-settings')
+    rows = []
+    try:
+        spec = importlib.util.spec_from_file_location('mas_settings_catalog', path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)          # defines CATS etc.; guarded by __name__ == '__main__', so safe to import
+        for key, cat_title, cat_desc, icon, items in mod.CATS:
+            for it in items:
+                title = it.get('title', '')
+                if not title: continue
+                page = it['page'] if it.get('kind') == 'page' else key
+                kw = ' '.join([title, it.get('desc', ''), cat_title, cat_desc])
+                rows.append((title, kw, icon, [path, page]))
+    except Exception:
+        pass
+    if not rows:  # mas-settings missing or could not be read: fall back to a short list rather than nothing
+        rows = [('Personalize', 'dark light mode wallpaper background theme colors', 'mas-personalize', ['/usr/local/bin/mas-settings', 'personalize']),
+                ('System update', 'update upgrade version', 'mas-update', ['/usr/local/bin/mas-settings', 'update']),
+                ('Accounts', 'user password account', 'mas-user', ['/usr/local/bin/mas-accounts']),
+                ('Network', 'wifi internet ethernet', 'network-wireless', ['nm-connection-editor']),
+                ('Sound', 'volume audio speaker', 'audio-volume-high', ['pavucontrol']),
+                ('Display', 'screen resolution monitor', 'video-display', ['xfce4-display-settings'])]
+    return rows
 
 
 def alive(pid):
@@ -40,13 +87,22 @@ def alive(pid):
         return False
 
 
+def notify_fail(msg):
+    # a broken entry should say so instead of just looking like a dead button
+    try:
+        subprocess.Popen(['notify-send', '-i', 'dialog-warning', 'MAS', msg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
 def launch(cmd):
     if shutil.which(cmd[0]) is None and not os.path.exists(cmd[0]):
+        notify_fail('"%s" is not installed on this PC.' % os.path.basename(cmd[0]))
         return
     try:
         subprocess.Popen((['/usr/local/bin/mas-launch'] if os.path.exists('/usr/local/bin/mas-launch') else []) + list(cmd), start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception:
-        pass
+    except Exception as e:
+        notify_fail('Could not open "%s": %s' % (os.path.basename(cmd[0]), e))
 
 
 class Start(Gtk.Window):
@@ -61,10 +117,17 @@ class Start(Gtk.Window):
             self.set_visual(screen.get_rgba_visual())
         self.set_app_paintable(True)
         css = Gtk.CssProvider()
-        css.load_from_data(b"window.mas-root { background-color: transparent; } .mas-win-in { margin: 0; }")
+        css.load_from_data(b"window.mas-root { background-color: transparent; } .mas-win-in { margin: 0; }"
+                           b" .mas-search-error { border-color: #e05252; box-shadow: 0 0 0 1px #e05252; }")
         Gtk.StyleContext.add_provider_for_screen(screen, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         self.get_style_context().add_class('mas-root')
         self.popover_open = False
+        self.pinned = load_pinned()
+        self.settings_index = load_settings_index()
+        self.search_gen = 0                 # bumped on every keystroke so a slow background file search cannot
+        self._shake_id = None               # overwrite newer results with stale ones (bug 69)
+        self.app_expanded = False
+        self.file_expanded = False
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         outer.get_style_context().add_class('mas-window')
@@ -91,7 +154,10 @@ class Start(Gtk.Window):
         sc.add(self.results)
         self.stack.add_named(sc, 'results')
 
-        inner.pack_start(self.build_footer(), False, False, 0)
+        footer = self.build_footer()
+        inner.pack_start(footer, False, False, 0)
+        # bug 75: Tab order was not defined - make it predictable (search box, then results, then footer)
+        inner.set_focus_chain([self.entry, self.stack, footer])
         self.connect('focus-out-event', self.on_focus_out)
         self.connect('key-press-event', self.on_key)
         self.connect('size-allocate', self.on_size)
@@ -116,23 +182,54 @@ class Start(Gtk.Window):
             v.pack_start(l1, False, False, 0); v.pack_start(l2, False, False, 0)
             h.pack_start(v, True, True, 0); b.add(h)
             if cmd is None:
-                b.set_sensitive(False)
+                b.connect('clicked', lambda _b, tt=t: self.soon(tt))
             else:
                 b.connect('clicked', lambda _b, c=cmd: self.go(c))
             grid.attach(b, i % 2, i // 2, 1, 1)
         box.pack_start(grid, False, False, 0)
         lab = Gtk.Label(label='PINNED', xalign=0); lab.get_style_context().add_class('mas-section'); lab.set_margin_top(8)
         box.pack_start(lab, False, False, 0)
-        row = Gtk.Box(homogeneous=True, spacing=4)
-        for t, icon, cmd in PINNED:
+        self.pinned_row = Gtk.Box(homogeneous=True, spacing=4)
+        self.fill_pinned_row()
+        box.pack_start(self.pinned_row, False, False, 0)
+        return box
+
+    def fill_pinned_row(self):
+        """(Re)draw the PINNED row from self.pinned - called again after a pin/unpin/reorder (bug 74:
+        this row used to be a fixed list of 5 with no way to change it)."""
+        for c in list(self.pinned_row.get_children()): self.pinned_row.remove(c)
+        for i, (t, icon, cmd) in enumerate(self.pinned):
             b = Gtk.Button(); b.set_relief(Gtk.ReliefStyle.NONE); b.get_style_context().add_class('mas-pinned')
             v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             v.pack_start(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.DND), False, False, 0)
             v.pack_start(Gtk.Label(label=t), False, False, 0)
             b.add(v); b.connect('clicked', lambda _b, c=cmd: self.go(c))
-            row.pack_start(b, True, True, 0)
-        box.pack_start(row, False, False, 0)
-        return box
+            b.connect('button-press-event', self.on_pinned_press, i)
+            self.pinned_row.pack_start(b, True, True, 0)
+        self.pinned_row.show_all()
+
+    def on_pinned_press(self, _b, ev, i):
+        if ev.button != 3: return False          # right click only
+        m = Gtk.Menu()
+        def add(t, cb):
+            it = Gtk.MenuItem.new_with_label(t); it.connect('activate', lambda _i: cb()); m.append(it)
+        add('Unpin from Start', lambda: self.unpin(i))
+        if i > 0: add('Move earlier', lambda: self.move_pinned(i, i - 1))
+        if i < len(self.pinned) - 1: add('Move later', lambda: self.move_pinned(i, i + 1))
+        m.show_all(); m.popup_at_pointer(ev)
+        return True
+
+    def unpin(self, i):
+        del self.pinned[i]; save_pinned(self.pinned); self.fill_pinned_row()
+
+    def move_pinned(self, i, j):
+        self.pinned[i], self.pinned[j] = self.pinned[j], self.pinned[i]
+        save_pinned(self.pinned); self.fill_pinned_row()
+
+    def pin_app(self, title, icon, cmd):
+        if any(c == cmd for _t, _i, c in self.pinned):
+            return
+        self.pinned.append((title, icon, cmd)); save_pinned(self.pinned); self.fill_pinned_row()
 
     def build_footer(self):
         h = Gtk.Box(spacing=10); h.set_margin_top(6)
@@ -143,12 +240,19 @@ class Start(Gtk.Window):
         pw = Gtk.Button(); pw.set_relief(Gtk.ReliefStyle.NONE); pw.get_style_context().add_class('mas-icon-btn')
         pw.add(Gtk.Image.new_from_icon_name('mas-power', Gtk.IconSize.LARGE_TOOLBAR)); pw.set_tooltip_text('Power')
         lk = Gtk.Button(); lk.set_relief(Gtk.ReliefStyle.NONE); lk.get_style_context().add_class('mas-icon-btn')
-        lk.add(Gtk.Image.new_from_icon_name('mas-lock', Gtk.IconSize.LARGE_TOOLBAR)); lk.set_tooltip_text('Sign out (back to the login screen)')
-        lk.connect('clicked', lambda _b: self.go(['xfce4-session-logout', '--logout']))
+        lk.add(Gtk.Image.new_from_icon_name('mas-lock', Gtk.IconSize.LARGE_TOOLBAR)); lk.set_tooltip_text('Lock this computer')
+        # bug 72: this button used to sign out instead of locking the screen
+        lk.connect('clicked', lambda _b: self.go(['xflock4']))
         pop = Gtk.Popover.new(pw)
         pb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin=8)
-        for t, c in (('Sign out', ['xfce4-session-logout', '--logout']), ('Restart', ['systemctl', 'reboot']), ('Shut down', ['systemctl', 'poweroff'])):
-            b = Gtk.ModelButton(text=t); b.connect('clicked', lambda _b, cc=c: self.go(cc)); pb.pack_start(b, False, False, 0)
+        # bug 73: Restart/Shut down used to fire with no confirmation - one click turned the PC off
+        power_actions = (
+            ('Sign out', ['xfce4-session-logout', '--logout'], None),
+            ('Restart', ['systemctl', 'reboot'], 'Restart the computer now? Unsaved work in open programs will be lost.'),
+            ('Shut down', ['systemctl', 'poweroff'], 'Shut down the computer now? Unsaved work in open programs will be lost.'),
+        )
+        for t, c, confirm in power_actions:
+            b = Gtk.ModelButton(text=t); b.connect('clicked', lambda _b, cc=c, cf=confirm, tt=t: self.power_action(cc, cf, tt)); pb.pack_start(b, False, False, 0)
         pb.show_all(); pop.add(pb)
         pop.connect('closed', lambda *_: setattr(self, 'popover_open', False))
         pw.connect('clicked', lambda _b: (setattr(self, 'popover_open', True), pop.popup()))
@@ -189,10 +293,37 @@ class Start(Gtk.Window):
     def on_key(self, _w, ev):
         if ev.keyval == Gdk.KEY_Escape:
             Gtk.main_quit(); return True
-        if ev.keyval == Gdk.KEY_Down and self.stack.get_visible_child_name() == 'results':
-            row = self.results.get_selected_row() or self.results.get_row_at_index(0)
-            if row: row.grab_focus()
+        if self.stack.get_visible_child_name() == 'results':
+            if ev.keyval == Gdk.KEY_Down:
+                row = self.results.get_selected_row() or self.results.get_row_at_index(0)
+                if row: row.grab_focus()
+                return False
+            # bug 75: Up from the list used to do nothing instead of returning to the search box
+            if ev.keyval == Gdk.KEY_Up:
+                row = self.results.get_selected_row()
+                if row and row.get_index() == 0:
+                    self.entry.grab_focus(); self.entry.set_position(-1)
+                    return True
         return False
+
+    def power_action(self, cmd, confirm, label):
+        if confirm:
+            d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                                   buttons=Gtk.ButtonsType.NONE, text=confirm)
+            d.add_buttons('Cancel', Gtk.ResponseType.CANCEL, label, Gtk.ResponseType.OK)
+            d.set_default_response(Gtk.ResponseType.CANCEL)
+            r = d.run(); d.destroy()
+            if r != Gtk.ResponseType.OK: return
+        self.go(cmd)
+
+    def soon(self, title):
+        # a card with no program behind it yet: say so instead of doing nothing
+        try:
+            subprocess.Popen(['notify-send', '-i', 'dialog-information', title, f'{title} apps are not available yet. They are planned for a future MAS update.'],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+        GLib.idle_add(Gtk.main_quit)
 
     def go(self, cmd):
         launch(cmd)
@@ -205,14 +336,17 @@ class Start(Gtk.Window):
     # ---------- search
     def on_changed(self, entry):
         q = entry.get_text().strip().lower()
+        self.search_gen += 1                 # bug 69: any search already in flight is now stale
         if getattr(self, '_t', None): GLib.source_remove(self._t)
         if not q:
             self.stack.set_visible_child_name('home'); return
-        self._t = GLib.timeout_add(120, self.do_search, q)
+        self.app_expanded = False; self.file_expanded = False
+        self._t = GLib.timeout_add(120, self.do_search, q, self.search_gen)
 
-    def do_search(self, q):
+    def do_search(self, q, gen):
         self._t = None
-        for r in self.results.get_children(): self.results.remove(r)
+        if gen != self.search_gen: return False
+        # apps + settings: small, in-memory lists - fast enough to do right here
         hits = []
         for ai in Gio.AppInfo.get_all():
             if not ai.should_show(): continue
@@ -221,44 +355,124 @@ class Start(Gtk.Window):
             if q in hay:
                 hits.append((0 if name.lower().startswith(q) else 1, name, 'App', ai.get_icon(), ('app', ai)))
         hits.sort(key=lambda h: (h[0], h[1].lower()))
-        rows = hits[:7]
-        for t, kw, icon, cmd in SETTINGS:
+        self.last_app_hits = hits
+        self.last_settings_hits = []
+        for t, kw, icon, cmd in self.settings_index:
             if q in (t + ' ' + kw).lower():
-                rows.append((2, t, 'Setting', Gio.ThemedIcon.new(icon), ('cmd', cmd)))
-        home = os.path.expanduser('~'); n = 0; files = []
+                self.last_settings_hits.append((2, t, 'Setting', Gio.ThemedIcon.new(icon), ('cmd', cmd)))
+        self.last_file_hits = None            # not known yet - the background thread below fills this in
+        self.render_results(q)
+        # bug 69: file search used to walk the whole home folder (up to 6000 files) on the GTK main
+        # thread, freezing the menu while typing. Do that part in the background instead.
         if len(q) >= 2:
+            threading.Thread(target=self._file_search_thread, args=(q, gen), daemon=True).start()
+        return False
+
+    def _file_search_thread(self, q, gen):
+        home = os.path.expanduser('~'); n = 0; files = []
+        try:
             for base, dirs, fs in os.walk(home):
+                if gen != self.search_gen: return    # query changed while we were walking: stop early
                 dirs[:] = [d for d in dirs if not d.startswith('.')]
                 if base[len(home):].count('/') >= 4: dirs[:] = []
                 for f in fs + dirs:
                     n += 1
                     if q in f.lower() and not f.startswith('.'):
                         files.append(os.path.join(base, f))
-                if n > 6000 or len(files) >= 6: break
-        for p in files[:6]:
+                if n > 6000 or len(files) >= MAX_FILES_EXPANDED: break
+        except Exception:
+            pass
+        rows = []
+        for p in files[:MAX_FILES_EXPANDED]:
             ic = Gio.content_type_get_icon(Gio.content_type_guess(p, None)[0])
             rows.append((3, os.path.basename(p), p.replace(home, '~'), ic, ('file', p)))
+        GLib.idle_add(self._file_search_done, q, gen, rows)
+
+    def _file_search_done(self, q, gen, rows):
+        if gen != self.search_gen: return False      # a newer search has started since: discard
+        self.last_file_hits = rows
+        self.render_results(q)
+        return False
+
+    def render_results(self, q):
+        """Draw the current app/settings/file hits, respecting the 'show more' expand state
+        (bug 71: results used to be hard-capped at 7 apps / 6 files with no way to see more)."""
+        for r in self.results.get_children(): self.results.remove(r)
+        app_hits = getattr(self, 'last_app_hits', [])
+        n_apps = MAX_APPS_EXPANDED if self.app_expanded else MAX_APPS_SHOWN
+        rows = list(app_hits[:n_apps])
+        if not self.app_expanded and len(app_hits) > MAX_APPS_SHOWN:
+            rows.append((1, 'Show %d more apps' % (len(app_hits) - MAX_APPS_SHOWN), '', None, ('more_apps', None)))
+        rows += getattr(self, 'last_settings_hits', [])
+        file_hits = self.last_file_hits
+        if file_hits is None:
+            rows.append((3, 'Searching files...', '', None, ('none', None)))
+        else:
+            n_files = MAX_FILES_EXPANDED if self.file_expanded else MAX_FILES_SHOWN
+            rows += file_hits[:n_files]
+            if not self.file_expanded and len(file_hits) > MAX_FILES_SHOWN:
+                rows.append((3, 'Show %d more files' % (len(file_hits) - MAX_FILES_SHOWN), '', None, ('more_files', None)))
         for _, name, kind, icon, act in rows:
             row = Gtk.ListBoxRow(); row.act = act
             h = Gtk.Box(spacing=12, margin=8)
-            img = Gtk.Image.new_from_gicon(icon, Gtk.IconSize.LARGE_TOOLBAR) if icon else Gtk.Image.new_from_icon_name('application-x-executable', Gtk.IconSize.LARGE_TOOLBAR)
+            if icon:
+                img = Gtk.Image.new_from_gicon(icon, Gtk.IconSize.LARGE_TOOLBAR)
+            elif act[0] in ('more_apps', 'more_files'):
+                img = Gtk.Image.new_from_icon_name('view-more-symbolic', Gtk.IconSize.LARGE_TOOLBAR)
+            elif act[0] == 'none':
+                img = Gtk.Image.new_from_icon_name('content-loading-symbolic', Gtk.IconSize.LARGE_TOOLBAR)
+            else:
+                img = Gtk.Image.new_from_icon_name('application-x-executable', Gtk.IconSize.LARGE_TOOLBAR)
             h.pack_start(img, False, False, 0)
             v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
             v.pack_start(Gtk.Label(label=name, xalign=0), False, False, 0)
-            s = Gtk.Label(label=kind, xalign=0); s.get_style_context().add_class('mas-sub'); v.pack_start(s, False, False, 0)
-            h.pack_start(v, True, True, 0); row.add(h); self.results.add(row)
+            if kind:
+                s = Gtk.Label(label=kind, xalign=0); s.get_style_context().add_class('mas-sub'); v.pack_start(s, False, False, 0)
+            h.pack_start(v, True, True, 0); row.add(h)
+            if act[0] == 'app':
+                row.connect('button-press-event', self.on_result_press, act[1])
+            self.results.add(row)
         if not rows:
-            row = Gtk.ListBoxRow(); row.act = None; row.set_activatable(False)
+            row = Gtk.ListBoxRow(); row.act = ('none', None); row.set_activatable(False)
             l = Gtk.Label(label='Nothing found', margin=20); l.get_style_context().add_class('mas-sub'); row.add(l); self.results.add(row)
         self.results.show_all()
         self.stack.set_visible_child_name('results')
         first = self.results.get_row_at_index(0)
         if first: self.results.select_row(first)
-        return False
+
+    def on_result_press(self, _row, ev, ai):
+        if ev.button != 3: return False
+        title = ai.get_display_name() or ''
+        gicon = ai.get_icon()
+        icon_name = gicon.to_string() if gicon else 'application-x-executable'
+        desktop_file = ai.get_filename() if hasattr(ai, 'get_filename') else None
+        cmd = ['gio', 'launch', desktop_file] if desktop_file else None
+        if not cmd: return False
+        pinned = any(c == cmd for _t, _i, c in self.pinned)
+        m = Gtk.Menu()
+        it = Gtk.MenuItem.new_with_label('Unpin from Start' if pinned else 'Pin to Start')
+        if pinned:
+            it.connect('activate', lambda _i: self.unpin(next(j for j, (_t, _ic, c) in enumerate(self.pinned) if c == cmd)))
+        else:
+            it.connect('activate', lambda _i: self.pin_app(title, icon_name, cmd))
+        m.append(it); m.show_all(); m.popup_at_pointer(ev)
+        return True
 
     def on_enter(self, _e):
         row = self.results.get_selected_row()
-        if row: self.run_row(row)
+        if row and getattr(row, 'act', None) and row.act[0] not in ('none',):
+            self.run_row(row)
+        else:
+            # bug 76: Enter with nothing selected used to do nothing and give no feedback
+            self.flash_entry()
+
+    def flash_entry(self):
+        self.entry.get_style_context().add_class('mas-search-error')
+        if self._shake_id: GLib.source_remove(self._shake_id)
+        def clear():
+            self.entry.get_style_context().remove_class('mas-search-error'); self._shake_id = None
+            return False
+        self._shake_id = GLib.timeout_add(350, clear)
 
     def run_row(self, row):
         act = getattr(row, 'act', None)
@@ -266,12 +480,30 @@ class Start(Gtk.Window):
         kind, val = act
         if kind == 'app':
             try: val.launch([], Gdk.Display.get_default().get_app_launch_context())
-            except Exception: pass
+            except Exception as e: notify_fail('Could not open "%s": %s' % (val.get_display_name(), e))
         elif kind == 'cmd':
             launch(val)
         elif kind == 'file':
-            launch(['xdg-open', val])
+            self.open_file(val)
+        elif kind == 'more_apps':
+            self.app_expanded = True; self.render_results(self.entry.get_text().strip().lower()); return
+        elif kind == 'more_files':
+            self.file_expanded = True; self.render_results(self.entry.get_text().strip().lower()); return
+        else:
+            return
         GLib.idle_add(Gtk.main_quit)
+
+    def open_file(self, path):
+        # bug 78: used to just launch xdg-open and say nothing if there was no program for the file
+        def work():
+            try:
+                r = subprocess.run(['xdg-open', path], capture_output=True, timeout=10)
+                ok = r.returncode == 0
+            except Exception:
+                ok = False
+            if not ok:
+                notify_fail('No program is set up to open "%s".' % os.path.basename(path))
+        threading.Thread(target=work, daemon=True).start()
 
 
 def main():

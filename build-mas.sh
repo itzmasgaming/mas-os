@@ -33,8 +33,13 @@ mkdir -p "$WORK" "$OUT"
 cp -r /usr/share/archiso/configs/releng "$PROFILE"
 
 echo "==> Branding the ISO"
+# bug 103: the ISO's file name only ever had the build date in it (iso_version), never the actual
+# MAS version, so there was no way to tell which MAS version an ISO contains just by its name.
+MAS_VERSION="$(sed -n 's/^VERSION=//p' "$HERE/overlay/etc/mas-release" | head -1)"
+MAS_VERSION="${MAS_VERSION:-0.0.0}"
 sed -i 's/^iso_name=.*/iso_name="mas"/' "$PROFILE/profiledef.sh"
-sed -i 's/^iso_label=.*/iso_label="MAS_$(date +%Y%m)"/' "$PROFILE/profiledef.sh"
+sed -i "s/^iso_version=.*/iso_version=\"${MAS_VERSION}-\$(date +%Y%m%d)\"/" "$PROFILE/profiledef.sh"
+sed -i "s/^iso_label=.*/iso_label=\"MAS_${MAS_VERSION//./}_\$(date +%Y%m)\"/" "$PROFILE/profiledef.sh"
 sed -i 's/^iso_publisher=.*/iso_publisher="MAS OS"/' "$PROFILE/profiledef.sh"
 sed -i 's/^iso_application=.*/iso_application="MAS OS live and installer"/' "$PROFILE/profiledef.sh"
 for d in syslinux grub efiboot; do
@@ -53,9 +58,14 @@ if ! grep -q '^\[multilib\]' "$PROFILE/pacman.conf"; then
 fi
 
 echo "==> Choosing packages"
-# Check names against the ISO's own repositories (with multilib), not the build machine's
-pacman --config "$PROFILE/pacman.conf" -Sy >/dev/null 2>&1 || pacman --config "$PROFILE/pacman.conf" -Sy
-have_pkg() { pacman --config "$PROFILE/pacman.conf" -Si "$1" >/dev/null 2>&1; }
+# Check names against the ISO's own repositories (with multilib), not the build machine's.
+# bug 104: "--config" alone still reads and writes the build machine's OWN pacman database
+# (/var/lib/pacman) unless "--dbpath" is also set - so this "-Sy" was quietly syncing the host's
+# real package database against the ISO's repo list. Give it its own throwaway database instead,
+# so this can never leave the host (or a long-lived container) in a partial-upgrade state.
+PACDB="$WORK/pacman-db"; mkdir -p "$PACDB"
+pacman --config "$PROFILE/pacman.conf" --dbpath "$PACDB" -Sy >/dev/null 2>&1 || pacman --config "$PROFILE/pacman.conf" --dbpath "$PACDB" -Sy
+have_pkg() { pacman --config "$PROFILE/pacman.conf" --dbpath "$PACDB" -Si "$1" >/dev/null 2>&1; }
 missing=()
 while read -r pkg; do have_pkg "$pkg" || missing+=("$pkg"); done < <(grep -vE '^\s*(#|$)' "$HERE/packages.txt")
 if [[ ${#missing[@]} -gt 0 ]]; then
@@ -85,9 +95,57 @@ while read -r pkg; do
 done < <(grep -vE '^\s*(#|$)' "$HERE/optional.txt")
 sort -u -o "$PKGFILE.sorted" <(grep -vE '^\s*(#|$)' "$PKGFILE") && mv "$PKGFILE.sorted" "$PKGFILE"
 
+# bug 105: nothing ever checked that every script under overlay/usr/local/bin actually parses -
+# a typo could ship straight to the ISO and only be found after someone booted it. Catch it here.
+echo "==> Checking every script in overlay/usr/local/bin for syntax errors"
+bad=()
+for f in "$HERE"/overlay/usr/local/bin/*; do
+  [[ -f "$f" ]] || continue
+  head1="$(head -c 64 "$f")"
+  case "$head1" in
+    '#!/usr/bin/python3'*|'#!/usr/bin/env python3'*)
+      python3 -m py_compile "$f" 2>/tmp/mas-synerr.$$ || { bad+=("$f: $(cat /tmp/mas-synerr.$$)"); }; rm -f /tmp/mas-synerr.$$ ;;
+    '#!/usr/bin/env bash'*|'#!/bin/bash'*|'#!'*'bash'*)
+      bash -n "$f" 2>/tmp/mas-synerr.$$ || { bad+=("$f: $(cat /tmp/mas-synerr.$$)"); }; rm -f /tmp/mas-synerr.$$ ;;
+  esac
+done
+find "$HERE/overlay" -depth -iname '__pycache__' -exec rm -rf {} +    # py_compile above just made some
+if [[ ${#bad[@]} -gt 0 ]]; then
+  echo "These scripts do not parse - fix them before building:" >&2
+  printf '%s\n' "${bad[@]}" >&2
+  exit 1
+fi
+
+# bug 106: nothing checked that the packages MAS's own scripts actually call for were included, so
+# a missing-app bug like #20-31 could ship again without anyone noticing until someone tried it.
+echo "==> Checking that packages MAS's own scripts rely on are included"
+declare -A NEEDS_PKG=(
+  [mousepad]=mousepad [ristretto]=ristretto [evince]=evince [galculator]=galculator
+  [xfce4-screenshooter]=xfce4-screenshooter [parole]=parole [xdg-user-dirs]=xdg-user-dirs
+  [gnome-disks]=gnome-disk-utility [bluetoothctl]=bluez [lpstat]=cups [file-roller]=file-roller
+  [redshift]=redshift [zbarcam]=zbar [twm]=xorg-twm [qrencode]=qrencode [wine]=wine [zenity]=zenity
+)
+have_in_lists() { grep -qxE "$1" "$HERE/packages.txt" "$HERE/optional.txt" 2>/dev/null; }
+missing_for_scripts=()
+for bin in "${!NEEDS_PKG[@]}"; do
+  pkg="${NEEDS_PKG[$bin]}"
+  if grep -rlq -- "$bin" "$HERE"/overlay/usr/local/bin/* 2>/dev/null && ! have_in_lists "$pkg"; then
+    missing_for_scripts+=("$bin -> $pkg")
+  fi
+done
+if [[ ${#missing_for_scripts[@]} -gt 0 ]]; then
+  echo "A script calls a program whose package is not in packages.txt or optional.txt:" >&2
+  printf '  %s\n' "${missing_for_scripts[@]}" >&2
+  exit 1
+fi
+
 echo "==> Adding the MAS layer (setup screen, installer, login screen, launchers, firewall, shield)"
 AIR="$PROFILE/airootfs"
+# bug 100: leftover __pycache__/*.pyc from testing scripts locally used to get copied straight into
+# the ISO (and from there into every update .tar.gz too, via make-update.sh). Never ship them.
+find "$HERE/overlay" -depth -iname '__pycache__' -exec rm -rf {} +
 cp -a "$HERE/overlay/." "$AIR/"
+find "$AIR" -depth -iname '__pycache__' -exec rm -rf {} +
 cp -a "$HERE/live/." "$AIR/"
 # Leftovers from an older upload of this kit (files from a zip are added over old ones, never removed)
 rm -f "$AIR/etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml"
@@ -172,6 +230,10 @@ PERMS="$WORK/perms.txt"
     if [[ -d "$p" || "$p" == */Desktop/*.desktop ]]; then echo "  [\"$rel\"]=\"1000:1000:0755\""; else echo "  [\"$rel\"]=\"1000:1000:0644\""; fi
   done < <(find "$AIR/home/mas" -mindepth 1)
   for f in "$HERE"/overlay/usr/local/bin/*; do
+    # bug 101: __pycache__ is cleaned out well before this point (see "bug 100" above), but this
+    # loop would otherwise treat any junk folder that landed here as if it were a program and hand
+    # it a 0755 entry - skip anything that is not an actual file, just in case.
+    [[ -f "$f" ]] || continue
     echo "  [\"/usr/local/bin/$(basename "$f")\"]=\"0:0:0755\""
   done
 } > "$PERMS"

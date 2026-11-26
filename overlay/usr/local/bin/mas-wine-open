@@ -1,16 +1,86 @@
 #!/usr/bin/env bash
-# mas-wine-open - runs a Windows program (.exe .msi .bat) with Wine.
-#   mas-wine-open FILE              normal: uses your Wine folder (~/.wine)
-#   mas-wine-open --sandbox FILE    throw-away: new empty Wine folder, no access to your files, erased when closed
+# mas-wine-open - runs a Windows program (.exe .msi .bat .lnk) with Wine.
+#   mas-wine-open                    no file given: shows Recent / Installed / Browse (bug 80)
+#   mas-wine-open FILE                normal: uses your Wine folder (~/.wine)
+#   mas-wine-open --sandbox [FILE]    throw-away: new empty Wine folder, no access to your files, erased when closed
 set -u
 SANDBOX=0
 if [[ "${1:-}" == "--sandbox" ]]; then SANDBOX=1; shift; fi
 FILE="${1:-}"
+RECENT="$HOME/.config/mas/wine-recent.tsv"      # path<TAB>display name<TAB>last-used epoch, newest first
+WINEPREFIX="${WINEPREFIX:-$HOME/.wine}"
 
 say() { if command -v zenity >/dev/null 2>&1 && [[ -n "${DISPLAY:-}" ]]; then zenity --error --no-wrap --title "MAS" --text "$1"; else printf '%s\n' "$1" >&2; fi; }
 
+# ---------- bug 80: Recent / Installed / Browse picker (only when launched from the Start menu card with no file) ----------
+record_recent() { # FILE
+  local path="$1" name; name="$(basename -- "$1")"
+  local tmp="$RECENT.tmp"
+  mkdir -p "$(dirname "$RECENT")"
+  { printf '%s\t%s\t%s\n' "$path" "$name" "$(date +%s)"
+    [[ -f "$RECENT" ]] && awk -F'\t' -v p="$path" '$1 != p' "$RECENT"
+  } | head -n 15 > "$tmp" && mv -f "$tmp" "$RECENT"
+}
+
+scan_installed() {
+  # Shortcuts Windows installers leave in the Start Menu inside the Wine prefix - this is what
+  # "installed Windows apps" means here, since Wine has no separate app registry of its own.
+  local base
+  for base in "$WINEPREFIX"/drive_c/users/*/Start\ Menu/Programs "$WINEPREFIX/drive_c/ProgramData/Microsoft/Windows/Start Menu/Programs"; do
+    [[ -d "$base" ]] || continue
+    find "$base" -iname '*.lnk' 2>/dev/null
+  done | sort -u
+}
+
+browse_for_file() {
+  zenity --file-selection --title "Choose a Windows program" \
+         --file-filter "Windows programs | *.exe *.EXE *.msi *.MSI *.bat *.BAT *.cmd *.CMD *.lnk *.LNK" 2>/dev/null
+}
+
+# bug 84: winecfg and the built-in Wine uninstaller were not reachable anywhere in the UI
+ACTION_CFG="__mas_winecfg__"
+ACTION_UNINSTALL="__mas_uninstall__"
+
+pick_program() {
+  local rows=() seen="" path name
+  rows+=("$ACTION_CFG" "Windows settings (winecfg)" "Action")
+  rows+=("$ACTION_UNINSTALL" "Uninstall a Windows program" "Action")
+  if [[ -f "$RECENT" ]]; then
+    while IFS=$'\t' read -r path name _epoch; do
+      [[ -f "$path" ]] || continue             # do not offer a recent program whose file is gone
+      rows+=("$path" "$name" "Recent")
+      seen+="|$path|"
+    done < "$RECENT"
+  fi
+  while IFS= read -r path; do
+    [[ -n "$path" ]] || continue
+    [[ "$seen" == *"|$path|"* ]] && continue   # already listed under Recent
+    name="$(basename -- "$path")"; name="${name%.[Ll][Nn][Kk]}"
+    rows+=("$path" "$name" "Installed")
+  done < <(scan_installed)
+
+  local choice rc
+  choice="$(zenity --list --title "Windows programs" --text "Pick a program, or browse for one:" --width 560 --height 420 \
+            --column "Path" --column "Name" --column "Kind" --hide-column=1 --print-column=1 \
+            "${rows[@]}" --extra-button "Browse for a program..." 2>/dev/null)"; rc=$?
+  if [[ "$choice" == "Browse for a program..." ]]; then
+    FILE="$(browse_for_file)" || exit 0
+    return
+  fi
+  (( rc == 0 )) && [[ -n "$choice" ]] || exit 0
+  if [[ "$choice" == "$ACTION_CFG" ]]; then
+    command -v winecfg >/dev/null 2>&1 && winecfg || say "winecfg is not installed."
+    exit 0
+  fi
+  if [[ "$choice" == "$ACTION_UNINSTALL" ]]; then
+    wine uninstaller
+    exit 0
+  fi
+  FILE="$choice"
+}
+
 if [[ -z "$FILE" ]]; then
-  FILE="$(zenity --file-selection --title "Choose a Windows program" --file-filter "Windows programs | *.exe *.EXE *.msi *.MSI *.bat *.BAT" 2>/dev/null)" || exit 0
+  pick_program
 fi
 [[ -f "$FILE" ]] || { say "File not found:\n$FILE"; exit 1; }
 command -v wine >/dev/null 2>&1 || { say "Wine is not installed."; exit 1; }
@@ -18,16 +88,35 @@ FILE="$(readlink -f -- "$FILE")"
 
 run_wine() { # FILE
   case "${1,,}" in
-    *.msi) wine msiexec /i "$1" ;;
-    *.bat) wine cmd /c "$1" ;;
-    *)     wine start /unix "$1" ;;
+    *.msi)         wine msiexec /i "$1" ;;
+    *.bat|*.cmd)   wine cmd /c "$1" ;;    # bug 81: .cmd is a batch script too, same as .bat - not a plain .exe
+    *)             wine start /unix "$1" ;;      # also handles .lnk and .com: Wine's start.exe resolves shortcuts itself
   esac
+}
+
+# ---------- bug 79: first run silently builds ~/.wine for 30-60s and looks frozen - say so ----------
+first_run_setup() { # prefix-dir
+  local prefix="$1"
+  [[ -d "$prefix/drive_c" ]] && return 0       # already set up: nothing to wait for
+  local note_pid=""
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send -i mas-windows -t 60000 "MAS" "Setting up Windows compatibility for the first time. This can take a minute - the program will open once it is ready." >/dev/null 2>&1
+  elif command -v zenity >/dev/null 2>&1; then
+    ( zenity --info --no-wrap --title "MAS" --text "Setting up Windows compatibility for the first time.\nThis can take a minute - the program will open once it is ready." ) &
+    note_pid=$!
+  fi
+  WINEPREFIX="$prefix" WINEDEBUG=-all wine wineboot --init >/dev/null 2>&1
+  [[ -n "$note_pid" ]] && kill "$note_pid" 2>/dev/null
+  command -v notify-send >/dev/null 2>&1 && notify-send -i mas-windows "MAS" "Windows compatibility is ready." >/dev/null 2>&1
 }
 
 if [[ $SANDBOX -eq 0 ]]; then
   export WINEDEBUG="${WINEDEBUG:--all}"
+  first_run_setup "$WINEPREFIX"
   run_wine "$FILE"
-  exit $?
+  rc=$?
+  record_recent "$FILE"
+  exit $rc
 fi
 
 # --- sandbox: empty Wine folder in a temporary place, removed afterwards.
@@ -43,12 +132,27 @@ else
   SHARE_X=0
 fi
 T="$(mktemp -d /var/tmp/mas-winebox.XXXXXX)"
-XPID=""
-cleanup() { [[ -n "$XPID" ]] && kill "$XPID" 2>/dev/null; rm -rf "$T"; }   # no "wineserver -k" here: on the host it would hit the real ~/.wine
+XPID=""; WMPID=""
+cleanup() {   # no "wineserver -k" here: on the host it would hit the real ~/.wine
+  [[ -n "$WMPID" ]] && kill "$WMPID" 2>/dev/null
+  [[ -n "$XPID" ]] && kill "$XPID" 2>/dev/null
+  rm -rf "$T"
+}
 trap cleanup EXIT
 mkdir -p "$T/home" "$T/work"
-cp -- "$FILE" "$T/work/" || { say "Could not copy the program."; exit 1; }
+# bug 83: copying only the one file broke any program that needs its other files (DLLs, game data,
+# save folders) sitting beside the .exe - copy its whole containing folder instead.
+SRC_DIR="$(dirname -- "$FILE")"
+SRC_KB="$(du -sk -- "$SRC_DIR" 2>/dev/null | cut -f1)"; SRC_KB="${SRC_KB:-0}"
+if (( SRC_KB > 4 * 1024 * 1024 )); then  # > ~4 GB: this folder is probably not just the program
+  command -v zenity >/dev/null 2>&1 && zenity --question --no-wrap --title "MAS Sandbox" \
+    --text "The program's folder is large (about $((SRC_KB / 1024 / 1024)) GB) - copying all of it into the sandbox could take a while.\n\nCopy it anyway?" || exit 1
+fi
+if ! cp -r -- "$SRC_DIR/." "$T/work/" 2>/dev/null; then say "Could not copy the program."; exit 1; fi
 NAME="$(basename -- "$FILE")"
+# the sandbox always starts from an empty prefix by design, so this is every time, not just "first run" - a
+# quick, non-blocking notice is enough here rather than the bigger dialog used on the real ~/.wine above.
+command -v notify-send >/dev/null 2>&1 && notify-send -i mas-windows -t 15000 "MAS Sandbox" "Preparing a throw-away copy of Windows compatibility - this can take a little while." >/dev/null 2>&1
 
 ARGS=(--unshare-all --new-session --die-with-parent
       --ro-bind /usr /usr --ro-bind /etc /etc --proc /proc --dev /dev --tmpfs /tmp
@@ -75,11 +179,17 @@ else
   [[ -S "/tmp/.X11-unix/X$N" ]] || { say "Could not start the private screen."; exit 1; }
   ARGS+=(--ro-bind "/tmp/.X11-unix/X$N" "/tmp/.X11-unix/X$N")
   DISP=":$N"
+  # bug 82: Xephyr on its own has no window manager, so sandboxed windows had no title bars and
+  # could not be moved, resized or maximized. Run a minimal one on that private screen.
+  if command -v twm >/dev/null 2>&1; then
+    DISPLAY="$DISP" twm >/dev/null 2>&1 &
+    WMPID=$!
+  fi
 fi
 ARGS+=(--setenv DISPLAY "$DISP")
 
 case "${NAME,,}" in
-  *.msi) bwrap "${ARGS[@]}" wine msiexec /i "$T/work/$NAME" ;;
-  *.bat) bwrap "${ARGS[@]}" wine cmd /c "$T/work/$NAME" ;;
-  *)     bwrap "${ARGS[@]}" wine start /wait /unix "$T/work/$NAME" ;;
+  *.msi)       bwrap "${ARGS[@]}" wine msiexec /i "$T/work/$NAME" ;;
+  *.bat|*.cmd) bwrap "${ARGS[@]}" wine cmd /c "$T/work/$NAME" ;;
+  *)           bwrap "${ARGS[@]}" wine start /wait /unix "$T/work/$NAME" ;;
 esac

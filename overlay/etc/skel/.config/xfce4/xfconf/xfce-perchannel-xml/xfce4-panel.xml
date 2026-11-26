@@ -24,7 +24,10 @@
         <value type="int" value="11"/>
         <value type="int" value="12"/>
         <value type="int" value="13"/>
+        <value type="int" value="19"/>
+        <value type="int" value="21"/>
         <value type="int" value="14"/>
+        <value type="int" value="20"/>
       </property>
     </property>
   </property>
@@ -79,12 +82,25 @@
       <property name="enable-keyboard-shortcuts" type="bool" value="true"/>
     </property>
     <property name="plugin-13" type="string" value="power-manager-plugin"/>
+    <!-- bug 94: no keyboard layout / language indicator anywhere in the taskbar -->
+    <property name="plugin-19" type="string" value="xfce4-xkb-plugin">
+      <property name="display-type" type="uint" value="1"/>  <!-- 1 = short text label, e.g. "EN", not a flag -->
+      <property name="group-policy" type="uint" value="0"/>
+    </property>
+    <!-- bug 95: no notification/action centre - pop-ups just vanished with no history -->
+    <property name="plugin-21" type="string" value="launcher">
+      <property name="items" type="array"><value type="string" value="21.desktop"/></property>
+      <property name="disable-tooltips" type="bool" value="false"/>
+    </property>
     <property name="plugin-14" type="string" value="clock">
       <property name="mode" type="uint" value="2"/>
       <property name="digital-layout" type="uint" value="3"/>
-      <property name="digital-time-format" type="string" value="%l:%M %P"/>
+      <!-- bug 93: "%l" padded single-digit hours with a leading space ("  9:30 am"); "%-l" does not -->
+      <property name="digital-time-format" type="string" value="%-l:%M %P"/>
       <property name="digital-date-format" type="string" value="%d/%m/%Y"/>
       <property name="tooltip-format" type="string" value="%A %d %B %Y"/>
     </property>
+    <!-- bug 92: no "show desktop" button at the far right of the taskbar -->
+    <property name="plugin-20" type="string" value="showdesktop"/>
   </property>
 </channel>

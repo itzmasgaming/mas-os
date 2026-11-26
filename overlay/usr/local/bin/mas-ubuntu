@@ -1,14 +1,54 @@
 #!/usr/bin/env bash
 # mas-ubuntu - opens a small window with an Ubuntu LTS command line (like WSL).
 NAME=ubuntu
-IMAGE=docker.io/library/ubuntu:latest
+IMAGE=docker.io/library/ubuntu:24.04
+SETUP_LOCK="/tmp/mas-ubuntu-setup.lock"
 
-# Re-open inside a normal-sized terminal window
+already_set_up() { distrobox list 2>/dev/null | grep -qw "$NAME"; }
+
+# Re-open inside a normal-sized terminal window. Guard the FIRST-TIME SETUP so a second
+# click while the container is still being created does not open a second terminal and
+# race a second "distrobox create" - it instead shows a short notice and exits.
 if [[ -z "${MAS_IN_TERM:-}" ]]; then
+  if ! already_set_up; then
+    exec 8>"$SETUP_LOCK"
+    if ! flock -n 8; then
+      if command -v zenity >/dev/null 2>&1; then
+        zenity --info --no-wrap --title "Ubuntu LTS" --text "Ubuntu LTS is already being set up in another window.\nPlease wait for it to finish." --timeout 4 2>/dev/null
+      fi
+      exit 0
+    fi
+    # fd 8 stays open (and the lock held) across the exec below, for the whole setup.
+  fi
   exec env MAS_IN_TERM=1 xfce4-terminal --geometry=100x28 --title "Ubuntu LTS" -x "$0" "$@"
 fi
 
-if ! distrobox list 2>/dev/null | grep -qw "$NAME"; then
+check_podman() {
+  if ! command -v podman >/dev/null 2>&1; then
+    echo "podman is not installed; Ubuntu LTS cannot start."
+    return 1
+  fi
+  local me; me="$(id -un)"
+  if ! grep -q "^${me}:" /etc/subuid 2>/dev/null || ! grep -q "^${me}:" /etc/subgid 2>/dev/null; then
+    echo "Your account is missing the rootless-container ID ranges it needs (/etc/subuid, /etc/subgid)."
+    echo "Ask an administrator to run:"
+    echo "  sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 ${me}"
+    echo "then log out and back in, and try again."
+    return 1
+  fi
+  if ! podman info >/dev/null 2>&1; then
+    echo "podman could not start (rootless container setup problem)."
+    echo "Run 'podman info' in a terminal to see the full error."
+    return 1
+  fi
+  return 0
+}
+
+if ! already_set_up; then
+  if ! check_podman; then
+    read -r -p "Press Enter to close..." _
+    exit 1
+  fi
   echo "Setting up Ubuntu LTS (first time only, needs internet)..."
   if ! distrobox create --yes --name "$NAME" --image "$IMAGE"; then
     echo "Setup failed."

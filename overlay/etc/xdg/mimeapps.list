@@ -19,6 +19,24 @@ application/vnd.ms-opentype=mas-fonts.desktop
 x-scheme-handler/http=com.brave.Browser.desktop
 x-scheme-handler/https=com.brave.Browser.desktop
 text/html=com.brave.Browser.desktop
+# Everyday apps
+text/plain=org.xfce.mousepad.desktop
+text/x-log=org.xfce.mousepad.desktop
+application/x-zerosize=org.xfce.mousepad.desktop
+image/png=org.xfce.ristretto.desktop
+image/jpeg=org.xfce.ristretto.desktop
+image/gif=org.xfce.ristretto.desktop
+image/webp=org.xfce.ristretto.desktop
+image/bmp=org.xfce.ristretto.desktop
+image/svg+xml=org.xfce.ristretto.desktop
+application/pdf=org.gnome.Evince.desktop
+video/mp4=org.xfce.Parole.desktop
+video/x-matroska=org.xfce.Parole.desktop
+video/webm=org.xfce.Parole.desktop
+audio/mpeg=org.xfce.Parole.desktop
+audio/x-wav=org.xfce.Parole.desktop
+audio/flac=org.xfce.Parole.desktop
+audio/ogg=org.xfce.Parole.desktop
 
 [Added Associations]
 application/x-ms-dos-executable=mas-wine-open.desktop;

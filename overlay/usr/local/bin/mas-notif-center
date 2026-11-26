@@ -1,0 +1,83 @@
+#!/usr/bin/python3
+"""mas-notif-center - bug 95: shows the notification history mas-notif-history has been keeping,
+since the taskbar had no notification/action centre and pop-ups used to just vanish for good."""
+import json, os, time
+
+import gi
+gi.require_version('Gtk', '3.0'); gi.require_version('Gdk', '3.0')
+from gi.repository import Gtk, Gdk, GLib
+
+STORE = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'), 'mas', 'notifications.json')
+
+
+def load():
+    try:
+        with open(STORE) as f:
+            return json.load(f)
+    except Exception:
+        return []
+
+
+def when(ts):
+    d = time.time() - ts
+    if d < 60: return 'just now'
+    if d < 3600: return '%d min ago' % (d // 60)
+    if d < 86400: return '%d h ago' % (d // 3600)
+    return time.strftime('%d %b, %H:%M', time.localtime(ts))
+
+
+class Win(Gtk.Window):
+    def __init__(self):
+        super().__init__(title='Notifications')
+        self.set_default_size(380, 520)
+        self.set_type_hint(Gdk.WindowTypeHint.UTILITY)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        header = Gtk.Box(spacing=8, margin=10)
+        header.pack_start(Gtk.Label(label='Notifications', xalign=0), True, True, 0)
+        clear = Gtk.Button(label='Clear all'); clear.connect('clicked', lambda *_: self.clear_all())
+        header.pack_end(clear, False, False, 0)
+        box.pack_start(header, False, False, 0)
+        box.pack_start(Gtk.Separator(), False, False, 0)
+        self.list = Gtk.ListBox(); self.list.set_selection_mode(Gtk.SelectionMode.NONE)
+        sc = Gtk.ScrolledWindow(); sc.add(self.list)
+        box.pack_start(sc, True, True, 0)
+        self.add(box)
+        self.refresh()
+
+    def refresh(self):
+        for r in self.list.get_children(): self.list.remove(r)
+        entries = load()
+        if not entries:
+            row = Gtk.ListBoxRow(); row.set_activatable(False)
+            l = Gtk.Label(label='No notifications yet', margin=24); l.get_style_context().add_class('dim-label')
+            row.add(l); self.list.add(row)
+        for e in entries:
+            row = Gtk.ListBoxRow(); row.set_activatable(False)
+            v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin=10)
+            top = Gtk.Box(spacing=8)
+            top.pack_start(Gtk.Label(label=e.get('app') or 'Notification', xalign=0), True, True, 0)
+            t = Gtk.Label(label=when(e.get('time', 0))); t.get_style_context().add_class('dim-label')
+            top.pack_end(t, False, False, 0)
+            v.pack_start(top, False, False, 0)
+            if e.get('summary'):
+                s = Gtk.Label(label=e['summary'], xalign=0, wrap=True); s.get_style_context().add_class('dim-label')
+                v.pack_start(s, False, False, 0)
+            row.add(v); self.list.add(row)
+        self.list.show_all()
+
+    def clear_all(self):
+        try:
+            os.remove(STORE)
+        except Exception:
+            pass
+        self.refresh()
+
+
+def main():
+    w = Win(); w.connect('destroy', Gtk.main_quit); w.show_all()
+    GLib.timeout_add_seconds(5, lambda: (w.refresh(), True)[1])
+    Gtk.main()
+
+
+if __name__ == '__main__':
+    main()

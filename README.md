@@ -129,3 +129,16 @@ New VM: Linux / Arch Linux (64-bit), 4 GB RAM or more, 2 CPUs, **40 GB disk**, *
 
 ## v0.3.8
 - **Files**: Trash works (opens even when empty, Restore, Delete for good, Empty Trash); colourful icons - folders (Desktop/Documents/Downloads/Music/Pictures/Videos each with its own glyph), file types (images, video, audio, PDF, Word, Excel, slides, ZIP, programs, ISO, code, text, fonts) and ribbon buttons.
+
+## v0.3.9
+- Safety fix for the right-click menu helper: it only hides real menu popups (never panels or other windows) and always shows anything it hid again after 1.5 s.
+
+## v0.3.10
+- Fixed Settings: rows that open a MAS page (MAS Update, Colors, Background, Fonts, About) opened the same list again instead of the page.
+
+## v0.3.11
+- Fixed (bugs 1-17, 20-26): Task Manager Performance tab no longer freezes; busy pointer only for programs that open a window, shorter double-click guard, clear message when a program is missing; Start "Android" card answers; Settings: honest "Clear app cache" with confirmation, optional-package rows offer to install, no hangs; Files: "This PC" page safe, real clipboard copy/paste between windows and the desktop, drag and drop, search in subfolders, Network opens a network browser, standard folders created; Updater no longer shows an update that is already installed; Restore points can go back (and delete); taskbar "Type here to search" box.
+- New apps (update installs them): Mousepad, Ristretto, Evince, Galculator, Screenshooter (Print Screen), Parole, xdg-user-dirs.
+
+## v0.3.12
+- Bugs 27-35: Disks & partitions (GNOME Disks), printing (cups), Bluetooth (bluez), file-roller, Night light (redshift) now installed/working; Accounts: "Set a password" is the default button, clear message after 3 wrong admin tries, deleting "mas" removes autologin; Restore points: pick list with go back / delete / make new.

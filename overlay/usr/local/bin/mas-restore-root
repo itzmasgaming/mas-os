@@ -1,7 +1,37 @@
 #!/usr/bin/env bash
 # mas-restore-root - the small part of "Restore points" that needs administrator rights.
+#   list                 table for people
+#   list-raw             number|date|description, one restore point per line (for mas-restore)
+#   create               make a restore point now
+#   rollback NUMBER      go back to restore point NUMBER (the present is saved as a new restore point first; restart needed)
+#   delete NUMBER        delete restore point NUMBER
+set -u
+num() { [[ "${1:-}" =~ ^[0-9]+$ ]] && (( $1 > 0 )) || { echo "not a restore point number" >&2; exit 2; }; }
 case "${1:-}" in
-  list)   exec snapper -c root list --columns number,date,description ;;
-  create) exec snapper -c root create -d "Restore point made by hand" ;;
-  *) echo "usage: mas-restore-root list|create" >&2; exit 2 ;;
+  list)     exec snapper -c root list --columns number,date,description ;;
+  list-raw) snapper --csvout --separator '|' -c root list --columns number,date,description | tail -n +2 ;;
+  create)   exec snapper -c root create -d "Restore point made by hand" ;;
+  delete)   num "${2:-}"; exec snapper -c root delete "$2" ;;
+  rollback)
+    num "${2:-}"; n="$2"
+    [[ "$(findmnt -no FSTYPE / )" == btrfs ]] || { echo "Going back needs a Btrfs system disk." >&2; exit 3; }
+    dev="$(findmnt -no SOURCE / | sed 's/\[.*//')"
+    [[ -b "$dev" ]] || { echo "Cannot find the system disk." >&2; exit 3; }
+    top="$(mktemp -d /run/mas-rollback.XXXXXX)"
+    cleanup() { mountpoint -q "$top" && umount "$top"; rmdir "$top" 2>/dev/null; }
+    trap cleanup EXIT
+    mount -o subvolid=5 "$dev" "$top" || { echo "Cannot open the disk." >&2; exit 3; }
+    [[ -d "$top/@" && -d "$top/@snapshots/$n/snapshot" ]] || { echo "Restore point $n was not found." >&2; exit 4; }
+    # save the present first, so going back can itself be undone
+    snapper -c root create -d "Before going back to restore point $n" >/dev/null 2>&1 || true
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    mv "$top/@" "$top/@.before-restore-$stamp" || { echo "Could not set the current system aside." >&2; exit 5; }
+    if ! btrfs subvolume snapshot "$top/@snapshots/$n/snapshot" "$top/@" >/dev/null; then
+      mv "$top/@.before-restore-$stamp" "$top/@"       # put everything back as it was
+      echo "Could not bring back restore point $n. Nothing was changed." >&2; exit 5
+    fi
+    mkdir -p "$top/@/.snapshots"
+    echo "Restore point $n is ready. Restart the computer to finish."
+    ;;
+  *) echo "usage: mas-restore-root list|list-raw|create|rollback N|delete N" >&2; exit 2 ;;
 esac

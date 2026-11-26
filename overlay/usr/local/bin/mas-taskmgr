@@ -1,13 +1,12 @@
 #!/usr/bin/python3
 """mas-taskmgr - Task Manager (Processes + Performance), like Windows 10.   Shortcut: Ctrl+Shift+Esc"""
-import math, os, re, signal, sys, time
+import os, re, signal, sys, time
 
 import gi
-gi.require_version('Gtk', '3.0'); gi.require_version('Gdk', '3.0')
-from gi.repository import Gtk, Gdk, GLib
-import cairo
+gi.require_version('Gtk', '3.0')
+from gi.repository import Gtk, GLib
 try:
-    from Xlib import display as xdisplay, X, Xatom
+    from Xlib import display as xdisplay, Xatom
 except Exception:
     xdisplay = None
 
@@ -309,7 +308,7 @@ class TaskManager(Gtk.Window):
             val = Gtk.Label(xalign=0); val.get_style_context().add_class('mas-sub')
             v.pack_start(t, False, False, 0); v.pack_start(val, False, False, 0)
             h.pack_start(da, False, False, 0); h.pack_start(v, True, True, 0); b.add(h)
-            b.connect('clicked', lambda _b, k=key: self.select_perf(k))
+            b.connect('clicked', lambda _b, k=key: None if getattr(self, '_in_select', False) else self.select_perf(k))
             self.tiles[key] = (b, da, val); left.pack_start(b, False, False, 0)
         box.pack_start(left, False, False, 0)
         right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -326,7 +325,12 @@ class TaskManager(Gtk.Window):
 
     def select_perf(self, key):
         self.sel_key = key
-        for k, (b, _d, _v) in self.tiles.items(): b.set_active(k == key)
+        # set_active() fires "clicked" again, which called select_perf again forever - block it while we set the tiles
+        self._in_select = True
+        try:
+            for k, (b, _d, _v) in self.tiles.items(): b.set_active(k == key)
+        finally:
+            self._in_select = False
         self.refresh_perf()
 
     def draw_tile(self, da, cr, key):
