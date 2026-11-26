@@ -16,7 +16,8 @@ xfconf
 thunar
 thunar-volman
 gvfs
-gvfs-smb   # bug 11: "Network" opens Thunar's network:/// browser now, but without this it can't see SMB/Windows shares
+# bug 11: so "Network" (which opens Thunar's network:/// browser now) can actually see SMB/Windows shares
+gvfs-smb
 xfce4-terminal
 xfce4-notifyd
 xfce4-pulseaudio-plugin
